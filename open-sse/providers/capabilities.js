@@ -189,8 +189,8 @@ export const MODEL_CAPABILITIES = {
   // maxOutput 与 provider 覆盖层（PROVIDER_CAPABILITIES.opencode）保持一致：同一个
   // 模型按 provider / 别名 / null 三条路径解析必须给同一个数，否则 /v1/models 的
   // alias 分支会和主路径报不同的输出上限。
-  "deepseek-v4.1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 400000, maxOutput: 128000 },
-  "deepseek-v4-1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 400000, maxOutput: 128000 },
+  "deepseek-v4.1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 330000, maxOutput: 128000 },
+  "deepseek-v4-1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 330000, maxOutput: 128000 },
   "deepseek-flash":      { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 128000, maxOutput: 64000 },
 
   // Qwen plain coder/text (no vision) — registry "vision-model" / "coder-model" aliases
@@ -296,9 +296,9 @@ export const PROVIDER_CAPABILITIES = {
   // (VS Code Copilot etc.) compact correctly instead of hard-failing mid-session.
   "opencode": {
     "mimo-v2.6-flash-free": { vision: true, audioInput: true, videoInput: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1048576, maxOutput: 131072 },
-    "deepseek-v4.1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 400000, maxOutput: 128000 },
+    "deepseek-v4.1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 330000, maxOutput: 128000 },
     // 同一个模型的连字符写法也必须落在同一条覆盖上，否则两个 id 报不同的 maxOutput
-    "deepseek-v4-1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 400000, maxOutput: 128000 },
+    "deepseek-v4-1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 330000, maxOutput: 128000 },
   },
   "commandcode": {
     // K3.1 Pro 与 opencode-go 同一条模型数据（1,048,576 / 131,072）。不列出来会

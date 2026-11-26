@@ -198,17 +198,26 @@ function headerObject(headers) {
   return { ...headers };
 }
 
-function forward(transport, payload, signal, headerTimeoutMs = 0) {
+export function forward(transport, payload, signal, headerTimeoutMs = 0) {
   return new Promise((resolve, reject) => {
-    const body = JSON.stringify(payload);
+    let body = JSON.stringify(payload);
     let headerTimer = null;
     // 在途计数覆盖到响应体结束，不只是响应头：SSE 的 body 流还在跑的时候
     // 退役 sidecar 照样会掐断它。
     let settled = false;
+    // AbortSignal listeners are kept in Node's gcPersistentSignals set, and every listener
+    // closes over this scope (including the serialized body). If the listener is never
+    // removed, the signal, the request and the whole body stay reachable forever -- that
+    // was the bulk of the retained heap. Remove it in done().
+    let onAbort = null;
     transport.inflight++;
     const done = () => {
       if (settled) return;
       settled = true;
+      if (onAbort) {
+        try { signal.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+        onAbort = null;
+      }
       transport.inflight--;
       if (transport.retired && transport.inflight === 0) killChild(transport);
     };
@@ -263,9 +272,15 @@ function forward(transport, payload, signal, headerTimeoutMs = 0) {
         request.destroy(new Error("aborted"));
         return;
       }
-      signal.addEventListener("abort", () => request.destroy(new Error("aborted")), { once: true });
+      onAbort = () => request.destroy(new Error("aborted"));
+      signal.addEventListener("abort", onAbort, { once: true });
     }
     request.end(body);
+    // Drop the only strong reference to the serialized body: pooled sockets keep this
+    // request's listeners alive (Node keeps them reachable), and the response/error
+    // closures share
+    // this scope. Without this line every in-flight-at-the-time body stays reachable.
+    body = null;
   });
 }
 

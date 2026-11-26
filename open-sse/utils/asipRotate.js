@@ -204,9 +204,20 @@ function readToken() {
 
 function callAsip(path, payload, signal = null) {
   return new Promise((resolve) => {
-    if (DISABLED) return resolve({ error: "disabled" });
+    let settled = false;
+    let onAbort = null;
+    const settle = (v) => {
+      if (settled) return;
+      settled = true;
+      if (onAbort && signal) {
+        try { signal.removeEventListener("abort", onAbort); } catch { /* ignore */ }
+        onAbort = null;
+      }
+      resolve(v);
+    };
+    if (DISABLED) return settle({ error: "disabled" });
     const token = readToken();
-    if (!token) return resolve({ error: "no-token" });
+    if (!token) return settle({ error: "no-token" });
     const body = payload ? JSON.stringify(payload) : "";
     let req;
     try {
@@ -232,11 +243,11 @@ function callAsip(path, payload, signal = null) {
           // res 只发 aborted + error，req 只发 close，end 永远不来。
           // 之前这里只挂 data/end，Promise 就永久 pending —— 而两处 await 外层
           // 没有超时，请求直接挂死（审查发现，实测 3s 仍未 settle）。
-          res.on("aborted", () => resolve({ error: "bad-response" }));
-          res.on("error", () => resolve({ error: "socket" }));
+          res.on("aborted", () => settle({ error: "bad-response" }));
+          res.on("error", () => settle({ error: "socket" }));
           if (res.statusCode >= 400) {
             res.resume();
-            resolve({ error: "bad-status-" + res.statusCode });
+            settle({ error: "bad-status-" + res.statusCode });
             return;
           }
           let buf = "";

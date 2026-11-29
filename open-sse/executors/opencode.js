@@ -1385,10 +1385,16 @@ export class OpenCodeExecutor extends BaseExecutor {
       // （当前 asip 主链路已不再返回 line_ok，留着是兼容旧版回包。）
       const ROTATED_REASONS = ["ok", "coalesced", "too_frequent",
         "already_retired", "line_ok",];
+      // line_unknown 的 switched_at 是旧槽位保留的历史值，不证明本次请求
+      // 期间真的切过线。只有显式给出目标端口/节点/出口时才允许重试。
+      const hasExplicitSwitchTarget = Boolean(
+        rotated.switchToUrl || rotated.switchToNode || rotated.switchToEgress
+      );
       // restartRequired 一票否决：没有可用闸口时不要重连重试，本进程马上要
       // 自重启，重试只会打在刚烧掉的原端口上、还撞上进程退出。
       const rotateHappened = ROTATED_REASONS.includes(rotated.reason)
-        && !rotated.restartRequired;
+        && !rotated.restartRequired
+        && (!rotated.lineUnknown || hasExplicitSwitchTarget);
       if (rotateHappened) {
         // Bun sidecar 按 proxy 复用 FetchSession，换 selector 不会动已建连接；
         // 换一个 generation 让它重建 session，否则重试还走旧隧道。
@@ -1774,13 +1780,18 @@ export class OpenCodeExecutor extends BaseExecutor {
       // line_ok 与 already_retired 同理：asip 明确说这条线还能用（实测 OK），
       // 没换线。按 asip 结论重连一次，在同一出口上重试即可。
       // restartRequired 一票否决：无可用闸口时不重试，由自重启接管。
+      // lineUnknown 时 switchedAt 可能是旧线路的历史时间；只有显式目标
+      // （端口/节点/出口）才能证明这次重试会离开原线路。
+      const hasExplicitSwitchTarget = Boolean(
+        asip.switchToUrl || asip.switchToNode || asip.switchToEgress
+      );
+      const hasFreshSwitchEvidence = !asip.lineUnknown
+        && asip.reason !== "no_healthy_slot"
+        && (asip.switchedAt >= requestStartedAt - ROTATE_CLOCK_SLACK_MS
+            || asip.reason === "already_retired"
+            || asip.reason === "line_ok");
       if (!asip.restartRequired
-          && (asip.switchedAt >= requestStartedAt - ROTATE_CLOCK_SLACK_MS
-              || asip.reason === "already_retired"
-              || asip.reason === "line_ok"
-              // 多端口：asip 指定了另一台 sing-box，这次重试就走它。独立进程、
-              // 独立连接池，等同于「已经换过出口」。
-              || Boolean(asip.switchToUrl))) {
+          && (hasFreshSwitchEvidence || hasExplicitSwitchTarget)) {
         // 换线阶段独立预算起点：只看「实际开始换线之后」的时间。
         // 首发上游等待与 re-session replay 都在 first429At 之后、这里之前，
         // 旧实现用 requestStartedAt 起算，会把它们算进 25s，导致首轮即
@@ -2147,9 +2158,14 @@ export class OpenCodeExecutor extends BaseExecutor {
           }
           const canContinue = Boolean(next.switchToUrl)
             || Boolean(next.switchToNode && next.switchToNode !== attemptNode)
-            || next.switchedAt >= attemptStartedAt
-            || next.reason === "already_retired"
-            || next.reason === "line_ok";
+            || Boolean(next.switchToEgress
+                && next.switchToEgress !== attemptEgress
+                && !triedEgress.has(next.switchToEgress))
+            || (!next.lineUnknown
+                && next.reason !== "no_healthy_slot"
+                && (next.switchedAt >= attemptStartedAt
+                    || next.reason === "already_retired"
+                    || next.reason === "line_ok"));
           if (!canContinue) {
             log?.warn?.("EGRESS", `retry ${attemptNo}/${MAX_ROTATE_ATTEMPTS - 1} 429 -> no further line (${next.reason}); giving up`);
             flushAttempt("stopped", next.reason === "timeout" ? "rotate_timeout" : "no_further_line");

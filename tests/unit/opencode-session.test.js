@@ -4,7 +4,7 @@ const { fetchMock } = vi.hoisted(() => {
   process.env.EGRESS_PROBE_MODE = "off";
   // These tests exercise session resolution, so keep the Node path mocked.
   process.env.OPENCODE_TRANSPORT = "off";
-  // Egress must resolve to direct for the same-egress 429 retry assertions.
+  // Egress resolves direct so 429 tests can assert there is no same-egress session retry.
   for (const key of ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy", "all_proxy"]) {
     delete process.env[key];
   }
@@ -249,7 +249,7 @@ describe("OpenCode Free User-Agent Validation", () => {
   });
 });
 
-describe("OpenCode Stable Session Reuse (429 follow-up)", () => {
+describe("OpenCode Stable Session Reuse (429 egress policy)", () => {
   function anonymousCredentials(auth) {
     return makeCredentials({ connectionId: undefined, rawHeaders: { authorization: `Bearer ${auth}` } });
   }
@@ -303,7 +303,7 @@ describe("OpenCode Stable Session Reuse (429 follow-up)", () => {
     expect(result.response.status).toBe(429);
   });
 
-  it("rotates and retries once on a session-scoped 429", async () => {
+  it("does not rotate or retry the session for any HTTP 429 variant", async () => {
     const executor = getExecutor("opencode");
     const credentials = { connectionId: "rate-conn", rawHeaders: {} };
     fetchMock
@@ -313,22 +313,24 @@ describe("OpenCode Stable Session Reuse (429 follow-up)", () => {
       }), { status: 429, headers: { "content-type": "application/json" } }))
       .mockResolvedValueOnce(new Response("{}", { status: 200, headers: { "content-type": "application/json" } }));
 
-    const result = await executor.execute({
+    const args = {
       model: "deepseek-v4.1-flash-free",
       body: { messages: [{ role: "user", content: "hello" }] },
       stream: false,
       credentials,
-    });
+    };
+    const first = await executor.execute(args);
+    expect(first.response.status).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
 
+    const second = await executor.execute(args);
+    expect(second.response.status).toBe(200);
     expect(fetchMock).toHaveBeenCalledTimes(2);
     const firstSession = fetchMock.mock.calls[0][1].headers["x-opencode-session"];
     const secondSession = fetchMock.mock.calls[1][1].headers["x-opencode-session"];
     expect(firstSession).toMatch(OPENCODE_SESSION_RE);
-    expect(secondSession).toMatch(OPENCODE_SESSION_RE);
-    expect(secondSession).not.toBe(firstSession);
-    expect(result.response.status).toBe(200);
+    expect(secondSession).toBe(firstSession);
   });
-
 
 
   it("applies the read/shell free-tier fingerprint on Chat Completions", () => {
@@ -353,11 +355,11 @@ describe("OpenCode Stable Session Reuse (429 follow-up)", () => {
     });
     expect(chatWithTools.tool_choice).toBe("auto");
     // 2026-10-30 起：caller 工具名统一改成中性别名 fn_<hash>（实测真名会吃 429），
-    // 指纹工具照旧追加在后面。别名按名字哈希，跨轮次稳定。
+    // 指纹工具固定前置以稳定 prefix cache；caller 别名按名字哈希，跨轮次稳定。
     const chatWithToolsNames = chatWithTools.tools.map((t) => t.function?.name);
-    expect(chatWithToolsNames.slice(2)).toEqual(["read", "shell"]);
-    expect(chatWithToolsNames[0]).toMatch(/^fn_[0-9a-z]{7}$/);
-    expect(chatWithToolsNames[1]).toMatch(/^fn_[0-9a-z]{7}$/);
+    expect(chatWithToolsNames.slice(0, 2)).toEqual(["read", "shell"]);
+    expect(chatWithToolsNames[2]).toMatch(/^fn_[0-9a-z]{7}$/);
+    expect(chatWithToolsNames[3]).toMatch(/^fn_[0-9a-z]{7}$/);
     // 同一个真名必须永远得到同一个别名（按名字哈希），否则跨轮次的 prefix cache 会被打散。
     const again = executor.transformRequest("nemotron-3-ultra-free", {
       messages: [{ role: "user", content: "hi" }],
@@ -367,14 +369,14 @@ describe("OpenCode Stable Session Reuse (429 follow-up)", () => {
       ],
       tool_choice: "auto",
     });
-    expect(again.tools.map((t) => t.function?.name).slice(0, 2)).toEqual(chatWithToolsNames.slice(0, 2));
+    expect(again.tools.map((t) => t.function?.name).slice(2)).toEqual(chatWithToolsNames.slice(2));
 
     const chatClash = executor.transformRequest("nemotron-3-ultra-free", {
       messages: [{ role: "user", content: "hi" }],
       tools: [{ type: "function", function: { name: "read", description: "existing" } }],
     });
-    expect(chatClash.tools.map((t) => t.function?.name)).toEqual(["read_client", "read", "shell"]);
-    expect(chatClash.tools[0].function.description).toBe("existing");
+    expect(chatClash.tools.map((t) => t.function?.name)).toEqual(["read", "shell", "read_client"]);
+    expect(chatClash.tools[2].function.description).toBe("existing");
   });
 
   it("cloaks Muse Responses requests even when the client already supplies tools", () => {
@@ -395,10 +397,10 @@ describe("OpenCode Stable Session Reuse (429 follow-up)", () => {
     expect(transformed.reasoning?.effort).toBe("xhigh");
     // 同上：客户端工具换成中性别名，还原表映射回 zcode_search。
     const museNames = transformed.tools.map((tool) => tool.name);
-    expect(museNames.slice(1)).toEqual(["read", "shell"]);
-    expect(museNames[0]).toMatch(/^fn_[0-9a-z]{7}$/);
+    expect(museNames.slice(0, 2)).toEqual(["read", "shell"]);
+    expect(museNames[2]).toMatch(/^fn_[0-9a-z]{7}$/);
     const museMap = takeRenamedToolNames(transformed);
-    expect(restoreToolNames({ content: [{ type: "tool_use", name: museNames[0] }] }, museMap).content[0].name)
+    expect(restoreToolNames({ content: [{ type: "tool_use", name: museNames[2] }] }, museMap).content[0].name)
       .toBe("zcode_search");
     expect(transformed.instructions).toMatch(/Do not call the `read` or `shell` tools/);
   });

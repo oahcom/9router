@@ -106,7 +106,7 @@ export const MAX_ROTATE_ATTEMPTS = Math.max(1, Number(process.env.OPENCODE_ROTAT
 // 换线重试的时间窗口。超预算就不再打：宁可把 429 交回调用方，
 // 也不要把一条请求拖到几十秒——上游限流窗口本来就不是秒级。
 // 起算点 = rotateStartedAt（进入换线阶段的时刻，见 executeInner 内的初始化）：
-// 首发上游等待与 re-session replay 不消耗它（2026-11-25 修复，旧实现用
+// 首发上游等待不消耗它（2026-11-25 修复，旧实现用
 // requestStartedAt 起算会把首发等待算进 25s，导致首轮即 budget spent、
 // 有 OK 节点也不换线）。2026-11-25 审查裁定 B 的语义约束仍然有效：
 // 窗口总长 25s 不放宽（客户端约 42s 就超时，放宽只会让慢请求更久占住连接），
@@ -136,8 +136,8 @@ const SESSION_HEADER = "x-opencode-session";
 const SESSION_FIELD = "_opencodeSession";
 
 // 每个出口 IP 固定 15 个上游会话；IP 变即重建，IP 内每 10 次轮换一个。
-// 旧方案「每天固定 15 个、全天所有出口复用」实测会被上游按 session 全局烧穿：
-// 同一 IP 换 session 立即 OK，而旧 15 个整串 429（见 asip docs §五）。
+// 这是会话池分配策略，不是 429 恢复策略：所有 HTTP 429 / FreeTierError
+// 均交给 ASIP 按出口 IP 记账和换线，不在同一出口上通过换 session 重放。
 const SESSION_POOL_SIZE = 15;
 const SESSION_POOL_SWITCH_EVERY = 10;
 const SESSION_POOL_MAX_KEYS = 8192;
@@ -197,11 +197,6 @@ function pickSessionForEgress(egressIp = "", egressId = "", opts = {}) {
   return nextSessionInPool(sessionPoolKey(egressIp, egressId), opts);
 }
 
-function nextSessionInPreparedPool(prepared) {
-  const current = prepared?.[SESSION_FIELD];
-  const key = poolKeyBySessionId.get(current) || sessionPoolKey("", "");
-  return nextSessionInPool(key, { rotate: true });
-}
 export const OPENCODE_SESSION_RE = /^ses_[0-9a-f]{12}[0-9A-Za-z]{14}$/;
 const BASE62_CHARS = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
 // chatCore falls back to `crypto.randomUUID() + Date.now()` for providerSessionId
@@ -294,8 +289,8 @@ const TRANSPORT_REPLAY_FAILURES = new Set([
  * 收窄的只是爆炸半径：换线只动一条线，另外 5 个端口的暖连接是无辜的，全局
  * bump 会让它们陪葬（egressGeneration 模块注释点名的老毛病）。无关端口若真
  * 陈旧（daemon 批量换线没通知本进程），socket 失败路径的
- * invalidatePortConnections 会按端口兜底。URL 判不出来时回退全局——与旧行为
- * 一致，宁可多清不可漏清。
+ * invalidatePortConnections 会按端口兜底。URL 判不出来（直连/未指派）时不清池，
+ * 避免把无法归属的单请求故障扩大成全局连接失效。
  */
 export function invalidateEgressConnections(oldUrl, newUrl) {  // 导出仅测试用（P0-2 契约）
   // 精准失效（P0-2，2026-11-15）：只动本次涉及的出口。旧实现 oldUrl 为空时
@@ -358,23 +353,15 @@ function nativeSession(headers) {
 }
 
 // One stable x-opencode-session per downstream identity, evicted after
-// MEMORY_CONFIG.sessionTtlMs like the other session stores. Production 429
-// bodies carry no timing, so a fresh session per request was assumed to be
-// the cost driver; that assumption is unverified — see the 08:00 wall-clock
-// window measured in asip's ledger (`.warp_ip_used.json`).
+// MEMORY_CONFIG.sessionTtlMs like the other session stores. HTTP 429 is handled
+// as an egress-IP signal; this cache does not trigger same-egress retries.
 const stableOpencodeSessions = new Map();
-const opencodeSessionEpochs = new Map();
 const MAX_STABLE_SESSIONS = 1000;
 const stableSessionCleanup = setInterval(() => {
   const now = Date.now();
   for (const [key, entry] of stableOpencodeSessions) {
     if (now - entry.lastUsed > MEMORY_CONFIG.sessionTtlMs) {
       stableOpencodeSessions.delete(key);
-    }
-  }
-  for (const [key, entry] of opencodeSessionEpochs) {
-    if (now - entry.lastUsed > MEMORY_CONFIG.sessionTtlMs) {
-      opencodeSessionEpochs.delete(key);
     }
   }
   for (const [key, entry] of translatedOpencodeSessions) {
@@ -399,22 +386,6 @@ function identityKey(credentials) {
 
 function sessionScopeKey(credentials, egressId) {
   return `${identityKey(credentials)}\0${egressId || DIRECT_EGRESS_ID}`;
-}
-
-function sessionEpoch(credentials, egressId) {
-  return opencodeSessionEpochs.get(sessionScopeKey(credentials, egressId))?.epoch || 0;
-}
-
-function rotateSession(credentials, egressId) {
-  if (nativeSession(credentials?.rawHeaders)) return false;
-  const key = sessionScopeKey(credentials, egressId);
-  const current = opencodeSessionEpochs.get(key);
-  if (opencodeSessionEpochs.size >= MAX_STABLE_SESSIONS && !current) {
-    opencodeSessionEpochs.delete(opencodeSessionEpochs.keys().next().value);
-  }
-  opencodeSessionEpochs.set(key, { epoch: (current?.epoch || 0) + 1, lastUsed: Date.now() });
-  stableOpencodeSessions.delete(key);
-  return true;
 }
 
 export function stableSessionId(credentials, egressId = "") {
@@ -633,47 +604,6 @@ function cloneRequestBody(body) {
   } catch {
     return body;
   }
-}
-
-// ── P0-3：生产侧 429 的同口径复测 ──────────────────────────────────────────
-// 探针侧 probe_warp.py:598-610 在 quota 之后换一代 session 复测一次，用「换会话」
-// 排除上游对单次请求的门控；生产侧此前一见 FreeUsageLimitError 就报障，零复测，
-// 于是同一个错误码有两套判决标准。这里只提供开关与「确实换过 session 的凭据」，
-// 复测动作在 executeInner 的 429 首发之后、rotateEgress 之前。
-// 默认关闭：OPENCODE_429_RESESSION_REPLAY=on 才启用，未验证前不改生产行为。
-const RESESSION_REPLAY_ENV = "OPENCODE_429_RESESSION_REPLAY";
-// replay 发生在 rotateEgress 之前，上游真把额度耗尽时它会一直等到上游回话，
-// 直接吃掉 ROTATE_ATTEMPT_BUDGET_MS，换线重试首轮即 budget spent。给 replay
-// 一个硬上限：到点放弃复测，把预算留给换线重试。
-const RESESSION_REPLAY_TIMEOUT_MS = 8000;
-
-export function resessionReplayEnabled(env = process.env) {
-  const v = String(env?.[RESESSION_REPLAY_ENV] ?? "").trim().toLowerCase();
-  return v === "on" || v === "1" || v === "true";
-}
-
-// 只换 session，不动出口，也**不动全局 epoch**：rotateSession() 会永久 bump 该
-// egress 的会话代际，一次复测不该产生跨请求副作用。同一出口池 15 选 1 有 1/15 概率
-// 抽回原值，撞了重抽最多 5 次；仍撞就放弃 —— 绝不拿「其实没换过 session」的
-// 假复测去给结论盖章。nativeSession（调用方显式指定上游会话）时不能换。
-// 只有 2xx 才证明首发是「单次门控误判」。403 是指纹被拒、5xx 是上游故障、
-// 429 是确认额度耗尽 —— 这三类都不能跳过报障。抽成纯函数让判据有单测锁住。
-export function isResessionReplaySuccess(status) {
-  return Number.isInteger(status) && status >= 200 && status < 300;
-}
-
-export function makeResessionCredentials(prepared) {
-  if (!prepared || typeof prepared !== "object") return null;
-  if (nativeSession(prepared?.rawHeaders)) return null;
-  const current = prepared[SESSION_FIELD];
-  if (!current) return null;
-  for (let i = 0; i < 5; i += 1) {
-    const next = nextSessionInPreparedPool(prepared);
-    if (next && next !== current) {
-      return { ...prepared, [SESSION_FIELD]: next };
-    }
-  }
-  return null;
 }
 
 const ERROR_TEXT_LIMIT = 8 * 1024;
@@ -1083,9 +1013,10 @@ export class OpenCodeExecutor extends BaseExecutor {
     let replay429Next = null;
     if (replayResult?.response?.status === 429 && rotation && accountingProxyUrl) {
       try {
+        const replayBodyText = await readResponseText(replayResult.response);
         const replayRetryAfterMs = parseRetryAfterMs(
           replayResult.response.headers,
-          await readResponseText(replayResult.response),
+          replayBodyText,
         );
         replay429Next = await rotateEgress("rate429", {
           signal: args?.signal,
@@ -1540,8 +1471,8 @@ export class OpenCodeExecutor extends BaseExecutor {
     const upstreamStatus = result.response.status;
     if (upstreamStatus === 429 && !first429At) { first429At = Date.now(); ctx.first429At = first429At; }
     // 首发 attempt 事件**延后到分类决策之后**（2026-11-25 第八轮裁决）：
-    // outcome 必须描述这一发的实际处置。403 只有 abusive traffic 才换线，
-    // 凭状态码提前标 retry 会出现「标了 retry 但根本没有下一发」的矛盾。
+    // outcome 必须描述这一发的实际处置。403 只有命中 FreeTierError（按 rate429）/ abusive traffic
+    // 才换线；凭状态码提前标 retry 会出现「标了 retry 但根本没有下一发」的矛盾。
     // 只记端口号，不记 IP/URL/凭据。
     const emitFirstAttempt = (outcome, detail) => {
       const _n0 = nextSendN();
@@ -1570,16 +1501,16 @@ export class OpenCodeExecutor extends BaseExecutor {
       return result;
     }
 
-    // 判据在 egressClassify.js 里（纯函数，单测覆盖）：429 一律换；403 只有
-    // abusive traffic 才换。FreeTierError 是请求指纹被拒，换 IP 无效。
+    // 判据在 egressClassify.js 里（纯函数，单测覆盖）：429 与 FreeTierError 均按 rate429；
+    // 只有 abusive traffic 403 按 abuse403，均进入 ASIP 出口惩罚链。
     // 403 才需要读正文 —— 429 不必为分类克隆一次响应体。
     let rotateReason = null;
     let classifyErr = null;
+    let classificationBody = "";
     try {
-      rotateReason = classifyRotateReason(
-        upstreamStatus,
-        upstreamStatus === 403 ? await readResponseText(result.response) : ""
-      );
+      classificationBody = (upstreamStatus === 429 || upstreamStatus === 403)
+        ? await readResponseText(result.response) : "";
+      rotateReason = classifyRotateReason(upstreamStatus, classificationBody);
     } catch (err) {
       classifyErr = err;
     }
@@ -1589,7 +1520,6 @@ export class OpenCodeExecutor extends BaseExecutor {
       throw classifyErr;
     }
     if (!rotateReason) {
-      // 403 判定为「换 IP 无效」：这一发就是结局，不再有下一发。
       emitFirstAttempt("success", "no_rotate");
       return result;
     }
@@ -1613,162 +1543,24 @@ export class OpenCodeExecutor extends BaseExecutor {
     // 旧条件 `retryBody || typeof args.body === "string"` 在 body 为 object 且
     // cloneRequestBody 失败时会跳过整个 EGRESS 块，导致 429 不记账不换线
     // （实测 311 个/22h 漏拦）。记账/换线必须无条件执行；重试才需要 body。
-    const firstBodyText = upstreamStatus === 429
-      ? await readResponseText(result.response)
-      : null;
+    const firstBodyText = upstreamStatus === 429 ? classificationBody : null;
     const rotateRetryAfterMs = upstreamStatus === 429
       ? parseRetryAfterMs(result.response.headers, firstBodyText)
       : null;
 
-    // 记账+换线：对 429/403 无条件执行（不依赖 body），但尊重 ASIP_DISABLED。
-    const asip = asipRotationEnabled() ? await rotateEgress(rotateReason, {
-      signal: args?.signal,
-      requestStartedAt,
-      failedEgress: requestEgress,
-      failedEgressSince: requestEgressSince,
-      proxyUrl: egress?.proxyUrl || null,
-      reqId: args?.reqId,
-      retryAfterMs: rotateRetryAfterMs || 0,
-    }) : { switched: false, switchedAt: 0, reason: "disabled", lineChanged: false, restartRequired: false };
+    // 429 / FreeTierError 记账与 IP 换线不依赖 session，必须无条件执行。
+      const asip = asipRotationEnabled() ? await rotateEgress(rotateReason, {
+        signal: args?.signal,
+        requestStartedAt,
+        failedEgress: requestEgress,
+        failedEgressSince: requestEgressSince,
+        proxyUrl: egress?.proxyUrl || null,
+        reqId: args?.reqId,
+        retryAfterMs: rotateRetryAfterMs || 0,
+      }) : { switched: false, switchedAt: 0, reason: "disabled", lineChanged: false, restartRequired: false };
 
-    if (retryBody || typeof args.body === "string") {
-      // 上游 429 的 Retry-After 必须透传给 asip 写 ban_until：默认 60s 回池
-      // 与实测 11~13h 的额度封禁严重错配，标脏当天就会被重新选中。
-      // readResponseText 用 response.clone()，不影响后面再读一次正文。
 
-      // P0-3 原目标：同出口 + 换 session + 克隆原 body，复测一次（与探针同口径）。
-      //   200   => 首发是单次门控误判：直接返回，不报障、不标脏、不换线。
-      //   仍 429 => 确认该出口额度耗尽，落回原报障路径；报障仍以首发的
-      //             requestStartedAt / retryAfterMs 为准，复测这一发不另记账。
-      // 走 super.execute（BaseExecutor）绕开 executeInner 的 429 处置链，杜绝
-      // 「重放 → 换线 → 重放」递归；proxyOptions 原样 = 绝不换端口（换端口就
-      // 变成借道重试，测的不再是这个出口）。
-      const replayBodySource = retryBody
-        || (typeof args.body === "string" ? args.body : null);
-      if (resessionReplayEnabled()
-          && upstreamStatus === 429
-          && /FreeUsageLimitError/.test(firstBodyText || "")
-          && replayBodySource) {
-        const replayCredentials = makeResessionCredentials(prepared);
-        if (replayCredentials) {
-          if (args?.signal?.aborted) {
-            // 客户端已经走了，复测注定没人收结果：直接跳过，别再烧一发上游配额。
-            log?.warn?.("EGRESS", "429 re-session replay skipped (caller signal aborted)");
-          } else {
-          log?.warn?.("EGRESS", "429 re-session replay -> same egress, fresh session");
-          // replay 串行挡在 rotateEgress 之前，不能让它无限等上游：8s 硬上限，
-          // 到点放弃复测，把 ROTATE_ATTEMPT_BUDGET_MS 留给换线重试。
-          // 外层 signal 与定时器指向同一个内部 controller，谁先到点谁 abort。
-          const replayCtrl = new AbortController();
-          const onReplayOuterAbort = () => replayCtrl.abort(args.signal.reason);
-          args.signal?.addEventListener?.("abort", onReplayOuterAbort, { once: true });
-          let replayTimedOut = false;
-          const replayTimer = setTimeout(() => {
-            replayTimedOut = true;
-            replayCtrl.abort();
-          }, RESESSION_REPLAY_TIMEOUT_MS);
-          const replayStartedAt = Date.now();
-          try {
-            const replayed = await super.execute({
-              ...args,
-              log,
-              credentials: replayCredentials,
-              body: cloneRequestBody(replayBodySource) || replayBodySource,
-              proxyOptions,
-              usedCredentials: undefined,
-              signal: replayCtrl.signal,
-            });
-            const replayStatus = replayed?.response?.status ?? null;
-            // 复测同样是真实发出的一发，必须计入基数。旧注释写「不另记账」，
-            // 那会让「发送次数 = EGRESS_ATTEMPT 行数」这条契约直接失效。
-            // 只有拿到 response 对象才算一发（第八轮裁决：无 response 不计入）。
-            const _replayHasResp = Boolean(replayed?.response);
-            if (!_replayHasResp) {
-              _emitG("EGRESS_SEND_ERROR", {
-                phase: "replay",
-                n_next: ctx.seq,
-                reason: "no_response",
-              });
-            }
-            if (_replayHasResp) {
-              const _nr = nextSendN();
-              const _nowR = Date.now();
-              _emitG("EGRESS_ATTEMPT", {
-                n: _nr,
-                phase: "replay",
-                first429_ms: first429At ? _nowR - first429At : null,
-                first429_offset_ms: first429At ? first429At - requestStartedAt : null,
-                req_ms: _nowR - requestStartedAt,
-                up: replayStatus,
-                tr: "bun",
-                src: _portOf(egress?.proxyUrl || null),
-                dst: null,
-                gen: generationFor(egress?.proxyUrl || null),
-                reason: null,
-                outcome: isResessionReplaySuccess(replayStatus) ? "success" : "retry",
-                stop: null,
-                detail: null,
-              });
-              ctx.lastDoneN = _nr;
-            }
-            if (isResessionReplaySuccess(replayStatus)) {
-              log?.warn?.("EGRESS",
-                `429 re-session replay -> ${replayStatus} (false positive); done`);
-              return replayed;
-            }
-            log?.warn?.("EGRESS",
-              `429 re-session replay -> ${replayStatus ?? "no response"}; continue accounting`);
-          } catch (error) {
-            // 三个互斥分支都要留一条 SEND_ERROR（第八轮审查：原普通异常分支
-            // 只打了 warn，事件流里这次发送凭空消失）。
-            if (args?.signal?.aborted) {
-              _emitG("EGRESS_SEND_ERROR", {
-                phase: "replay", n_next: ctx.seq, reason: "aborted",
-              });
-              // 外层先断了：照实说，别把客户端断开报成复测超时。
-              log?.warn?.("EGRESS",
-                "429 re-session replay aborted (caller gone); continue accounting");
-            } else if (replayTimedOut || error?.name === "AbortError") {
-              // 超时/中断：无法证明已到达上游，走非 attempt 事件。
-              _emitG("EGRESS_SEND_ERROR", {
-                phase: "replay",
-                n_next: ctx.seq,
-                reason: egressSendErrorReason(error),
-              });
-              // 超时按复测失败处理：落入下方报障路径，不额外记账、不 return。
-              // AbortError 的裸 message（"This operation was aborted"）没有信息量。
-              log?.warn?.("EGRESS",
-                `429 re-session replay timeout after ${RESESSION_REPLAY_TIMEOUT_MS}ms; continue accounting`);
-            } else {
-              // 普通异常：受控分类，绝不写 error.message。
-              _emitG("EGRESS_SEND_ERROR", {
-                phase: "replay",
-                n_next: ctx.seq,
-                reason: egressSendErrorReason(error),
-              });
-              log?.warn?.("EGRESS",
-                `429 re-session replay failed: ${error?.message ?? String(error)}`);
-            }
-          } finally {
-            clearTimeout(replayTimer);
-            args?.signal?.removeEventListener?.("abort", onReplayOuterAbort);
-            const replayElapsedMs = Date.now() - replayStartedAt;
-            if (replayElapsedMs > 3000) {
-              log?.warn?.("EGRESS",
-                `429 re-session replay took ${replayElapsedMs}ms (> 3000ms); watch rotate budget`);
-            }
-          }
-          }
-        } else {
-          // 凭据不可复测，跳过复测直接走报障；区分原因便于排查复测为何没发生。
-          const skipReason = nativeSession(prepared?.rawHeaders)
-            ? "native session"
-            : (!prepared?.[SESSION_FIELD] ? "missing session" : "session reroll collided x5");
-          log?.warn?.("EGRESS", `429 re-session replay skipped (${skipReason}); credentials not retestable`);
-        }
-      }
-
-      // asip 已在条件门外面无条件调用（记账+换线），这里直接复用结果。
+    // asip 已在条件门外面无条件调用（记账+换线），这里直接复用结果。
       // already_retired：asip 没换线，但这条 429 追的地址在请求发出之后已经被
       // 换掉了 —— 手里这条连接还挂在它上面，重连一次就够，不必再烧一条新线。
       // line_ok 与 already_retired 同理：asip 明确说这条线还能用（实测 OK），
@@ -1782,7 +1574,7 @@ export class OpenCodeExecutor extends BaseExecutor {
               // 独立连接池，等同于「已经换过出口」。
               || Boolean(asip.switchToUrl))) {
         // 换线阶段独立预算起点：只看「实际开始换线之后」的时间。
-        // 首发上游等待与 re-session replay 都在 first429At 之后、这里之前，
+        // 首发上游等待在 first429At 之后、这里之前，
         // 旧实现用 requestStartedAt 起算，会把它们算进 25s，导致首轮即
         // budget spent（近30min 116 次，有 OK 节点也没换过去）。
         // 本请求只进入一次换线阶段，所以这里初始化一次即可，不在循环内重置
@@ -2073,21 +1865,24 @@ export class OpenCodeExecutor extends BaseExecutor {
           // 24h 台账、后续请求反复撞墙（2026-11-14 实测 36/57 ERROR 429
           // 全是 borrowed_skip）。三发循环自身的记账一律按本闸失败处理。
           const borrowed = false;
-          if (targetProxyUrl) markAsipProxyCooling(targetProxyUrl);
           let next = null;
           if (accountingProxyUrl) {
             try {
               let attemptRetryAfterMs;
               try {
+                const attemptBodyText = await readResponseText(current.response);
                 attemptRetryAfterMs = parseRetryAfterMs(
                   current.response.headers,
-                  await readResponseText(current.response),
+                  attemptBodyText,
                 );
               } catch (readErr) {
                 // 已拿到上游响应，读正文失败也要留下这一发的账，再原样抛。
                 if (evt) flushAttempt("error", "read_failed");
                 throw readErr;
               }
+              // Free usage limit reached is an egress/IP-scoped 429 too; cool the
+              // destination port before ASIP records and rotates the failed IP.
+              if (targetProxyUrl) markAsipProxyCooling(targetProxyUrl);
               // asip_ms 只量这一次 /rotate 的实际耗时；异常路径也要记（finally）。
               const _asipT0 = performance.now();
               try {
@@ -2303,103 +2098,24 @@ export class OpenCodeExecutor extends BaseExecutor {
           logDecline(args?.log, asip.lineChanged ? "line-moved" : "timeout-rebuild");
         }
       }
-    }
-    const bodyText = await readResponseText(result.response);
-    const retryAfterMs = parseRetryAfterMs(result.response.headers, bodyText);
-    const ipScoped = /FreeUsageLimitError/.test(bodyText);
-    const rotated = ipScoped ? false : rotateSession(prepared, egress.id);
-
-    if (egress.kind === "direct" && !egress.confirmed) {
-      try {
-        const probed = await resolveEgress({ targetUrl, proxyOptions, forceProbe: true, fresh: true });
-        if (probed.confirmed) egress = probed;
-      } catch (error) {
-        log?.debug?.("EGRESS", `direct probe failed, fail-open: ${error.message}`);
+    if (result && result.response && (result.response.status === 429 || result.response.status === 403)) {
+      const bodyText = await readResponseText(result.response);
+      const retryAfterMs = parseRetryAfterMs(result.response.headers, bodyText);
+      const finalReason = classifyRotateReason(result.response.status, bodyText);
+      if (finalReason) {
+        // ASIP owns IP-level rotation. Never reinterpret a 429 / FreeTierError as
+        // a session-scoped failure or retry on the same egress with a fresh session.
+        emitStopOnce(finalReason === "abuse403" ? "no_retry_403" : "no_same_egress_retry");
+        const cooling = markEgressCooling(egress, retryAfterMs);
+        if (cooling) {
+          log?.warn?.(
+            "EGRESS",
+            `${describeEgress(egress)} cooling ${Math.ceil(cooling.retryAfterMs / 1000)}s (${finalReason})`
+          );
+        }
       }
     }
-
-    // 只有在直连出口上换会话重试才有意义：proxy 出口的 IP 由 asip 在固定 URL 底下换，
-    // 这里能做过的已经做过了，再打一次必然还是同一个结果。
-    const retrySameEgress = rotated && egress.kind === "direct";
-    if (!retrySameEgress) {
-      // 这里不再有任何上游发送，请求就地收场。
-      emitStopOnce(upstreamStatus === 403 ? "no_retry_403" : "no_same_egress_retry");
-      // 不重试才标冷却。反过来在同一个出口上重试、又把它标成冷却，两者互相矛盾。
-      const cooling = markEgressCooling(egress, retryAfterMs);
-      if (cooling) {
-        log?.warn?.(
-          "EGRESS",
-          `${describeEgress(egress)} cooling ${Math.ceil(cooling.retryAfterMs / 1000)}s (429, retry-after ${result.response.headers?.get?.("retry-after") ?? "none"})`
-        );
-      }
-      return result;
-    }
-
-    const retryEgress = egress;
-    const retryProxyOptions = proxyOptions;
-    const retryCredentials = this.prepareRequestCredentials({
-      ...args,
-      body: retryBody || args.body,
-      egressId: retryEgress.id,
-      egressIp: retryEgress.ip
-        || (retryEgress.kind === "proxy" ? (requestLine.tag || "") : ""),
-      sessionRotate: true,
-    });
-
-    log?.warn?.(
-      "EGRESS",
-      `${upstreamStatus} on ${describeEgress(egress)} → retry once on ${describeEgress(retryEgress)}`
-    );
-
-    let retryResult = null;
-    try {
-      retryResult = await super.execute({
-        ...args,
-        log,
-        body: retryBody || args.body,
-        credentials: retryCredentials,
-        proxyOptions: retryProxyOptions,
-      });
-    } catch (err) {
-      _emitG("EGRESS_SEND_ERROR", {
-        phase: "same_egress_retry",
-        n_next: ctx.seq,
-        reason: egressSendErrorReason(err),
-      });
-      throw err;
-    }
-    // 同出口换 session 重试：也是真实发出的一发，必须计入基数。
-    if (retryResult?.response) {
-      const _ns = nextSendN();
-      const _nowS = Date.now();
-      _emitG("EGRESS_ATTEMPT", {
-        n: _ns,
-        phase: "same_egress_retry",
-        first429_ms: first429At ? _nowS - first429At : null,
-        first429_offset_ms: first429At ? first429At - requestStartedAt : null,
-        req_ms: _nowS - requestStartedAt,
-        up: retryResult.response.status,
-        tr: "bun",
-        src: _portOf(egress?.proxyUrl || null),
-        dst: null,
-        gen: generationFor(egress?.proxyUrl || null),
-        reason: null,
-        outcome: retryResult.response.status === 429 ? "retry" : "success",
-        stop: null,
-        detail: null,
-      });
-      ctx.lastDoneN = _ns;
-    } else {
-      _emitG("EGRESS_SEND_ERROR", { phase: "same_egress_retry", n_next: ctx.seq, reason: "no_response" });
-    }
-
-    if (retryResult?.response?.status === 429) {
-      const retryText = await readResponseText(retryResult.response);
-      markEgressCooling(retryEgress, parseRetryAfterMs(retryResult.response.headers, retryText));
-      // 同出口重试仍 429：这是本次请求的最后一发，此时才允许发终止事件。
-      emitStopOnce("same_egress_still_429");
-    }
-    return retryResult;
+    return result;
   }
 
   // In-process retries of a synthetic transport failure only burn time; the

@@ -1,12 +1,13 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-const { fetchMock, rotateMock, egressMock } = vi.hoisted(() => {
+const { fetchMock, rotateMock, egressMock, markAsipProxyCoolingMock } = vi.hoisted(() => {
   process.env.EGRESS_PROBE_MODE = "off";
   process.env.OPENCODE_TRANSPORT = "off";
   return {
     fetchMock: vi.fn(),
     rotateMock: vi.fn(),
     egressMock: vi.fn(async () => ({ egress: null, tag: null, since: null })),
+    markAsipProxyCoolingMock: vi.fn(() => 0),
   };
 });
 
@@ -26,7 +27,7 @@ vi.mock("../../open-sse/utils/asipRotate.js", () => ({
   currentAsipEgressSince: () => null,
   // 换到另一台闸时要给原端口打短冷却；以前用例的 asip 回包从不带 switchToUrl，
   // 这个依赖没被触发过，缺了会在「第二跳落在已用地址」那条用例里炸。
-  markAsipProxyCooling: vi.fn(() => 0),
+  markAsipProxyCooling: markAsipProxyCoolingMock,
   isAsipProxyCooling: () => false,
 }));
 
@@ -66,7 +67,7 @@ function rateLimitedResponse({ headers = {}, body = {}, type = "FreeUsageLimitEr
     type: "error",
     error: {
       type,
-      message: "Free usage limit reached.",
+      message: "Rate limit exceeded",
       ...body,
     },
   }), {
@@ -120,6 +121,7 @@ beforeEach(() => {
   rotateMock.mockReset();
   egressMock.mockReset();
   egressMock.mockResolvedValue({ egress: null, tag: null, since: null });
+  markAsipProxyCoolingMock.mockReset();
   resetEgressState();
 });
 
@@ -166,6 +168,103 @@ describe("OpenCode free-lane egress switching", () => {
     // Fixed proxy egresses are not cooled here: sing-box owns the exit IP and
     // rotates it underneath the same proxy URL.
     expect(getEgressCooldown(identifyFixedEgress(TARGET, primary))).toBeNull();
+  });
+
+  it("treats 403 FreeTierError as rate429 and rotates the rate-limited egress IP", async () => {
+    const executor = getExecutor("opencode");
+    const proxyOptions = { ...pool("a", "http://proxy-a.example:8080") };
+    const body = makeBody("free-tier-egress-reputation");
+    asipRotated();
+    fetchMock
+      .mockResolvedValueOnce(new Response(JSON.stringify({
+        type: "error",
+        error: { type: "FreeTierError", message: "Free tier blocked for this egress IP" },
+      }), { status: 403, headers: { "content-type": "application/json" } }))
+      .mockResolvedValueOnce(okResponse());
+
+    const result = await run(executor, { body, proxyOptions, providerSessionId: "conv-free-tier-abuse" });
+
+    expect(result.response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(rotateMock).toHaveBeenCalledTimes(1);
+    expect(rotateMock.mock.calls[0][0]).toBe("rate429");
+    expect(normalizedBody(fetchMock.mock.calls[1][1].body))
+      .toEqual(normalizedBody(fetchMock.mock.calls[0][1].body));
+  });
+
+  it("continues rotating when a later hop returns Free usage limit 429", async () => {
+    const executor = getExecutor("opencode");
+    const proxyOptions = { ...pool("a", "http://proxy-a.example:8080") };
+    asipRotated();
+    fetchMock
+      .mockResolvedValueOnce(rateLimitedResponse({ type: "RateLimitError" }))
+      .mockResolvedValueOnce(rateLimitedResponse({
+        body: { message: "Free usage limit reached. Subscribe to OpenCode Go to keep going." },
+      }))
+      .mockResolvedValueOnce(okResponse());
+
+    const result = await run(executor, {
+      body: makeBody("quota-after-egress-hop"), proxyOptions,
+      providerSessionId: "conv-quota-after-hop",
+    });
+
+    expect(result.response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    // Both 429 responses are tied to the current egress and must be reported.
+    expect(rotateMock).toHaveBeenCalledTimes(2);
+    expect(rotateMock.mock.calls.map(call => call[0])).toEqual(["rate429", "rate429"]);
+    expect(result.response.status).toBe(200);
+  });
+
+  it("rotates and retries OpenCode Free usage exhaustion as an IP-level 429", async () => {
+    const executor = getExecutor("opencode");
+    const primary = pool("a", "http://proxy-a.example:8080");
+    const proxyOptions = { ...primary };
+    asipRotated();
+    fetchMock
+      .mockResolvedValueOnce(rateLimitedResponse({
+        body: { message: "Free usage limit reached. Subscribe to OpenCode Go to keep going." },
+      }))
+      .mockResolvedValueOnce(okResponse());
+
+    const result = await run(executor, {
+      body: makeBody("ip-quota"), proxyOptions,
+      providerSessionId: "conv-ip-quota",
+    });
+
+    expect(result.response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(rotateMock).toHaveBeenCalledTimes(1);
+    expect(rotateMock.mock.calls[0][0]).toBe("rate429");
+    expect(getEgressCooldown(identifyFixedEgress(TARGET, primary))).toBeNull();
+  });
+
+  it("ignores the retired same-egress re-session flag for IP-level FreeUsageLimitError", async () => {
+    const previous = process.env.OPENCODE_429_RESESSION_REPLAY;
+    process.env.OPENCODE_429_RESESSION_REPLAY = "on";
+    try {
+      const executor = getExecutor("opencode");
+      const proxyOptions = { ...pool("a", "http://proxy-a.example:8080") };
+      fetchMock.mockResolvedValueOnce(rateLimitedResponse());
+      rotateMock.mockResolvedValueOnce({
+        switched: false, switchedAt: 0, reason: "too_frequent", lineChanged: false,
+      });
+
+      const result = await run(executor, {
+        body: makeBody("no-session-replay"),
+        proxyOptions,
+        providerSessionId: "conv-no-session-replay",
+      });
+
+      expect(result.response.status).toBe(429);
+      expect(rotateMock).toHaveBeenCalledTimes(1);
+      expect(rotateMock.mock.calls[0][0]).toBe("rate429");
+      // No same-egress second send: the failed IP is handed to ASIP only.
+      expect(fetchMock).toHaveBeenCalledTimes(1);
+    } finally {
+      if (previous === undefined) delete process.env.OPENCODE_429_RESESSION_REPLAY;
+      else process.env.OPENCODE_429_RESESSION_REPLAY = previous;
+    }
   });
 
   it("on a FreeUsageLimitError: still asks asip, and the session follows the egress", async () => {
@@ -246,7 +345,7 @@ describe("OpenCode free-lane egress switching", () => {
     expect(secondSession).not.toBe(firstSession);
   });
 
-  it("on a direct-egress FreeUsageLimitError: keeps the body and retries on the same egress", async () => {
+  it("on direct-egress FreeUsageLimitError: retries only after ASIP reports an egress rotation", async () => {
     const executor = getExecutor("opencode");
     // Direct primary: no connectionProxyUrl.
     const proxyOptions = {
@@ -273,11 +372,8 @@ describe("OpenCode free-lane egress switching", () => {
     expect(first[2].connectionProxyUrl || "").toBe("");
     expect(second[2].connectionProxyUrl || "").toBe("");
     expect(normalizedBody(second[1].body)).toEqual(normalizedBody(first[1].body));
-    // The retry carries a well-formed session; it differs from attempt 1 only
-    // because sessions are scoped to the egress (sessionScopeKey = identity +
-    // egressId), not because a quota 429 forces an epoch rotation. Measured
-    // 2026-10-28: reusing one session across egresses is accepted upstream, so
-    // neither shape matters to the quota — the exit IP does.
+    // The second send is the ASIP-confirmed egress retry, not a same-egress
+    // session replay. The request body remains byte-equivalent.
     expect(second[1].headers["x-opencode-session"]).toMatch(OPENCODE_SESSION_RE);
   });
   it("tags every EGRESS warn with the request id it was given", async () => {
@@ -380,6 +476,30 @@ describe("OpenCode free-lane egress switching", () => {
     expect(result.response.status).toBe(429);
     expect(fetchMock).toHaveBeenCalledTimes(6); // 1 首发 + 5 换线重试（MAX_ROTATE_ATTEMPTS=6）
     expect(getEgressCooldown(identifyFixedEgress(TARGET, primary))).toBeNull();
+  });
+
+  it("rotates an IP-level Free usage 429 after a proactive cooldown handoff", async () => {
+    const executor = getExecutor("opencode");
+    const primary = pool("a", "http://proxy-a.example:8080");
+    const proxyOptions = { ...primary };
+    markEgressCooling(identifyFixedEgress(TARGET, primary), 120_000);
+    asipRotated({ switchToUrl: "http://proxy-b.example:8080" });
+    fetchMock
+      .mockResolvedValueOnce(rateLimitedResponse({
+        body: { message: "Free usage limit reached. Subscribe to OpenCode Go to keep going." },
+      }))
+      .mockResolvedValueOnce(okResponse());
+
+    const result = await run(executor, {
+      body: makeBody("provider-quota-after-cooldown-rotation"),
+      proxyOptions,
+      providerSessionId: "conv-provider-quota-cooldown",
+    });
+
+    expect(result.response.status).toBe(200);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(rotateMock).toHaveBeenCalled();
+    expect(rotateMock.mock.calls.at(-1)[0]).toBe("rate429");
   });
 
   it("keeps a fixed proxy when asked to cool it (the rotation manager owns the exit IP)", async () => {

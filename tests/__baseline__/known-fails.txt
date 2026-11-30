@@ -95,10 +95,6 @@ tests/unit/combo-credit-fallback.test.js :: combo credit fallback routes a 400 r
 # 记下来并写明缺什么。
 # proxyFetch 的 vi.mock 没带 clearProxyDispatchers：opencode.js 在 4 处换线点调它，
 # mock 里没有该导出，execute() 直接抛。要改的是测试的 mock，不是代码。
-tests/unit/opencode-egress.test.js :: OpenCode free-lane egress switching on 429: switches proxy + session and retries exactly once with the original body
-tests/unit/opencode-egress.test.js :: OpenCode free-lane egress switching on a FreeUsageLimitError: switches proxy without rotating the session
-tests/unit/opencode-session.test.js :: OpenCode Stable Session Reuse (429 follow-up) keeps the stable session on an IP-scoped 429
-tests/unit/opencode-session.test.js :: OpenCode Stable Session Reuse (429 follow-up) rotates and retries once on a session-scoped 429
 # live 网络：真打上游 mimo，上游现在回 400（同上面那条「Unsupported model」一组的成因）。
 tests/unit/mimo-free.live.test.js :: MiMo Free anti-abuse gate (live) chat WITH Chrome User-Agent → 200
 # cloud/ 目录不在本仓库（tests 里 import cloud/src/handlers/embeddings.js），永远是 suite load 失败。

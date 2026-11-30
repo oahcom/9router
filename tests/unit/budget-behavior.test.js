@@ -6,7 +6,6 @@ const { fetchMock, rotateMock, egressMock } = vi.hoisted(() => {
   process.env.OPENCODE_ROTATE_BUDGET_MS = "1";
   process.env.OPENCODE_TRANSPORT = "off";
   process.env.EGRESS_PROBE_MODE = "off";
-  process.env.OPENCODE_429_RESESSION_REPLAY = "off";
   return {
     fetchMock: vi.fn(),
     rotateMock: vi.fn(),
@@ -123,38 +122,6 @@ describe("换线阶段独立预算（行为修复）", () => {
     expect(budgetStop).toBe(true);
     // 且没有打满全部 6 发（说明是预算拦住的，不是次数上限）
     expect(attempts.filter((a) => a.phase === "rotate").length).toBeLessThan(5);
-  });
-
-  it("replay 真实执行并延迟后，仍发出第一发 rotate attempt（replay 不吃换线预算）", async () => {
-    // 真正打开 re-session replay（resessionReplayEnabled 每次从 env 实时读）
-    process.env.OPENCODE_429_RESESSION_REPLAY = "on";
-    let fetchCount = 0;
-    fetchMock.mockImplementation(async () => {
-      fetchCount += 1;
-      if (fetchCount === 2) {
-        // 第二次 super.execute = re-session replay。让它延迟 40ms（> 1ms 预算），
-        // 返回 429 使 replay 判定失败，继续走换线路径。
-        await new Promise((r) => setTimeout(r, 40));
-        return quotaLimited();
-      }
-      return quotaLimited();
-    });
-    rotateMock.mockImplementation(async () => ({
-      switched: true, reason: "ok", switchedAt: Date.now(), switchToUrl: "http://127.0.0.1:7893",
-    }));
-    const sink = makeLog();
-    try {
-      await run(new OpenCodeExecutor(), sink, { providerSessionId: "ses_budget_replay_test" });
-    } finally {
-      process.env.OPENCODE_429_RESESSION_REPLAY = "off";
-    }
-    const attempts = sink.of("EGRESS_ATTEMPT");
-    // 证明 replay 路径真的执行过（不是靠延迟 rotateMock 冒充）
-    const replayAttempts = attempts.filter((a) => a.phase === "replay");
-    expect(replayAttempts.length).toBeGreaterThanOrEqual(1);
-    // replay 延迟 40ms > 1ms 预算，但换线阶段独立起算，仍能发出 rotate
-    const rotateAttempts = attempts.filter((a) => a.phase === "rotate");
-    expect(rotateAttempts.length).toBeGreaterThanOrEqual(1);
   });
 
   it("首发等待远超预算时，换线仍获得独立窗口（会发出换线 attempt）", async () => {

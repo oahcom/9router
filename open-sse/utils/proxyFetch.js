@@ -389,11 +389,8 @@ async function createBypassRequest(parsedUrl, realIP, options) {
 }
 
 // OpenCode's free-tier gate answers 403 `FreeTierError` when the request
-// exits from an IP it has flagged — the transport itself succeeded, so the
-// proxy-failure fallback below never sees it and every retry keeps leaving
-// through the same flagged proxy. Live measurement (#4983): identical body and
-// headers in the same minute — flagged pool egress → 403 FreeTierError,
-// direct egress → 200.
+// exits from an IP it has flagged. Preserve this upstream rejection so the
+// OpenCode executor can classify it as rate429 and notify ASIP to rotate the IP.
 const FREE_TIER_ERROR_MARKER = "FreeTierError";
 
 /** Rebuild a response whose body we buffered while inspecting it. */
@@ -405,13 +402,8 @@ function bufferedResponse(text, original) {
   return new Response(text, { status: original.status, statusText: original.statusText, headers });
 }
 
-/**
- * After a proxied attempt, replay once on the direct egress when upstream
- * rejected the *proxy's IP* (403 FreeTierError). A body already consumed by
- * the first attempt cannot be resent, and strictProxy keeps its contract of
- * never leaving over another path — both return the rejection as-is.
- */
-async function replayFreeTierRejectionDirect(url, options, proxied, send) {
+/** Preserve FreeTierError instead of bypassing ASIP with an unaccounted direct replay. */
+async function preserveFreeTierRejection(proxied) {
   if (proxied.status !== 403) return proxied;
   let text;
   try {
@@ -419,27 +411,12 @@ async function replayFreeTierRejectionDirect(url, options, proxied, send) {
   } catch {
     return proxied;
   }
-  if (!text.includes(FREE_TIER_ERROR_MARKER)) return bufferedResponse(text, proxied);
-  if (options?.body && typeof options.body.getReader === "function" && options.body.locked) {
-    return bufferedResponse(text, proxied);
+  if (text.includes(FREE_TIER_ERROR_MARKER)) {
+    console.warn("[ProxyFetch] Preserving 403 FreeTierError for ASIP rate429 classification");
   }
-  console.warn(`[ProxyFetch] Proxy egress rejected by the OpenCode free-tier gate (403 FreeTierError); replaying direct: ${targetHost(url)}`);
-  try {
-    return await send(url, options);
-  } catch (directError) {
-    // The direct replay failed outright — surface the original rejection.
-    console.warn(`[ProxyFetch] Direct replay failed: ${directError.message}`);
-    return bufferedResponse(text, proxied);
-  }
+  return bufferedResponse(text, proxied);
 }
 
-function targetHost(url) {
-  try {
-    return new URL(typeof url === "string" ? url : url.toString()).host;
-  } catch {
-    return String(url);
-  }
-}
 
 // 逐跳复核：assertEgressTargetAllowed 只过首跳，30x 之后的目标从不重查，
 // 于是 `https://public/` → `302 http://169.254.169.254/` 能整段读到元数据。
@@ -600,7 +577,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
       const proxied = await proxySend(proxyUrl)(url, options);
       // strictProxy never leaves the configured path — pass the rejection through.
       if (proxyOptions?.strictProxy === true) return proxied;
-      return await replayFreeTierRejectionDirect(url, options, proxied, directSend);
+      return await preserveFreeTierRejection(proxied);
     } catch (proxyError) {
       if (proxyError?.code === "ERR_PROXY_DNS_MODE") throw proxyError;
       if (isEgressPolicyError(proxyError)) throw proxyError;
@@ -634,7 +611,7 @@ export async function proxyAwareFetch(url, options = {}, proxyOptions = null) {
           try {
             const retried = await proxySend(rotatedProxyUrl)(url, options);
             console.warn(`[ProxyFetch] Proxy failed (${lastError.message}); rotated -> ${rotatedProxyUrl}, recovered on attempt ${attempt}/${PROXY_FAILURE_ROTATE_ATTEMPTS}`);
-            return await replayFreeTierRejectionDirect(url, options, retried, directSend);
+            return await preserveFreeTierRejection(retried);
           } catch (retryError) {
             if (retryError?.name === "AbortError" && options?.signal?.aborted) throw retryError;
             console.warn(`[ProxyFetch] Rotated tunnel attempt ${attempt}/${PROXY_FAILURE_ROTATE_ATTEMPTS} failed: ${retryError.message}`);

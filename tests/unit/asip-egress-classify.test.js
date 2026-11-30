@@ -2,20 +2,22 @@ import { describe, expect, it } from "vitest";
 import { classifyRotateReason } from "../../open-sse/utils/egressClassify.js";
 
 describe("classifyRotateReason", () => {
-  it("429 一律按配额换线，不看正文", () => {
+  it("所有 429（包括 Free usage limit reached）都按出口 IP 限流换线", () => {
     expect(classifyRotateReason(429, "")).toBe("rate429");
     expect(classifyRotateReason(429, "Rate limit exceeded")).toBe("rate429");
     expect(classifyRotateReason(429, undefined)).toBe("rate429");
+    expect(classifyRotateReason(429, '{"type":"FreeUsageLimitError","message":"Free usage limit reached."}')).toBe("rate429");
   });
 
-  it("403 abusive traffic 才算出口信誉问题", () => {
+  it("403 abusive traffic 属于出口信誉问题", () => {
     expect(classifyRotateReason(403, '{"error":"We detected abusive traffic from this IP"}'))
       .toBe("abuse403");
     expect(classifyRotateReason(403, "ABUSIVE TRAFFIC blocked")).toBe("abuse403");
   });
 
-  it("403 FreeTierError 换出口无效，必须放过去", () => {
-    expect(classifyRotateReason(403, '{"error":{"type":"FreeTierError"}}')).toBe(null);
+  it("FreeTierError 即使通过 HTTP 403 返回，也按 rate429 出口限流处理", () => {
+    expect(classifyRotateReason(403, '{"error":{"type":"FreeTierError"}}')).toBe("rate429");
+    expect(classifyRotateReason(403, "FreeTierError")).toBe("rate429");
     expect(classifyRotateReason(403, "")).toBe(null);
     expect(classifyRotateReason(403, undefined)).toBe(null);
   });

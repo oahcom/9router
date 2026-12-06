@@ -24,6 +24,18 @@ const ASIP_GATE_PORTS = new Set(
 const ASIP_ROTATABLE_PORTS = new Set([...ASIP_PROXY_PORTS, ...ASIP_GATE_PORTS]);
 const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "[::1]", "::1"]);
 
+export function isAsipRotatableProxyUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const parsed = new URL(String(rawUrl));
+    if (!LOOPBACK_HOSTS.has(parsed.hostname)) return false;
+    const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
+    return ASIP_ROTATABLE_PORTS.has(port);
+  } catch {
+    return false;
+  }
+}
+
 // 连接超时换线的冷却。一条真的坏掉的端点（域名写错、对端长期不可达）会持续
 // 连接失败，每个请求都换一次线就是把出口池当消耗品烧。15s 内只换一次：真正
 // 的隧道故障也远慢于这个节奏，而 429/quota 那条路径另有 asip 自己的合并与
@@ -156,15 +168,7 @@ export class BaseExecutor {
       || process.env.ALL_PROXY || process.env.all_proxy
       || process.env.HTTP_PROXY || process.env.http_proxy || "";
     const rawUrl = proxyOptions?.url ?? proxyOptions?.connectionProxyUrl ?? (envProxy || null);
-    if (!rawUrl) return false;
-    try {
-      const parsed = new URL(String(rawUrl));
-      if (!LOOPBACK_HOSTS.has(parsed.hostname)) return false;
-      const port = parsed.port || (parsed.protocol === "https:" ? "443" : "80");
-      return ASIP_ROTATABLE_PORTS.has(port);
-    } catch {
-      return false;
-    }
+    return isAsipRotatableProxyUrl(rawUrl);
   }
 
   /**

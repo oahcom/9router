@@ -1,5 +1,5 @@
 import crypto from "crypto";
-import { BaseExecutor } from "./base.js";
+import { BaseExecutor, isAsipRotatableProxyUrl } from "./base.js";
 import { PROVIDERS } from "../config/providers.js";
 import { MEMORY_CONFIG, OPENCODE_TRANSPORT_CONFIG } from "../config/runtimeConfig.js";
 import { getThinkingLevels } from "../providers/thinkingLevels.js";
@@ -901,6 +901,19 @@ export class OpenCodeExecutor extends BaseExecutor {
       });
     }
     invalidateEgressConnections(context.proxyUrl, rotation?.switchToUrl);
+    const currentProxyUrl = context.proxyUrl
+      || args.proxyOptions?.url
+      || args.proxyOptions?.connectionProxyUrl
+      || null;
+    const hasAsipSwitchUrl = Boolean(rotation?.switchToUrl) && isAsipRotatableProxyUrl(rotation.switchToUrl);
+    if (currentProxyUrl && !isAsipRotatableProxyUrl(currentProxyUrl) && !hasAsipSwitchUrl) {
+      args.log?.warn?.(
+        "EGRESS",
+        `transport stall (${failure}) on non-asip proxy ${currentProxyUrl} without switchToUrl -> skip replay`,
+      );
+      return null;
+    }
+
     // （2026-11-16 定标：同线重放 4/31=13% 救回、真换线 11/22=50%。「rotate
     // 没换线就不重放」= 「停滞即换线」提案，会推翻「绝不再重放/declined 保
     // 同线重放/无闸口 429 合理漏出」等复盘契约，留主人拍板，这里不顺手改。）

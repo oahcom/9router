@@ -27,7 +27,10 @@ import { updateProviderCredentials, checkAndRefreshToken } from "../services/tok
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
+import { getModelType, PROVIDER_ID_TO_ALIAS } from "open-sse/config/providerModels.js";
+import { handleSystemoneCore } from "open-sse/handlers/systemoneCore.js";
 import { resolveSmartChoice } from "../services/systemoneRouter.js";
+import { saveRequestUsage } from "@/lib/usageDb.js";
 
 /**
  * Handle chat completion request
@@ -270,6 +273,26 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
 
   const { provider, model } = modelInfo;
 
+  // Decision (System One) models do not speak chat/completions upstream ??their
+  // body is {state, questions}. Route them through the systemone handler and wrap
+  // the answers back into a chat completion so chat-only clients still work.
+  // PROVIDER_MODELS is alias-keyed ("oc"), so resolve through the alias; a provider id
+  // passed directly never matches.
+  if (getModelType(PROVIDER_ID_TO_ALIAS[provider] || provider, model) === "systemone") {
+    // Only the OpenAI chat endpoint gets the chat-completion wrapping. The Anthropic
+    // messages and Responses endpoints share this handler; hand them a clear 400
+    // instead of a body their parsers cannot read.
+    const endpoint = clientRawRequest?.endpoint || "/v1/chat/completions";
+    log.request("POST", `${endpoint} | ${modelStr}`);
+    if (!endpoint.endsWith("/chat/completions")) {
+      return errorResponse(
+        HTTP_STATUS.BAD_REQUEST,
+        `System One decision model ${provider}/${model} is only available via /v1/chat/completions or /v1/systemone`
+      );
+    }
+    return handleDecisionChat({ body, provider, model, log, apiKey, endpoint, requestedModel: modelStr });
+  }
+
   // Routing shown in the unified "▶" line (client model → provider/model)
 
   // Extract userAgent from request
@@ -391,5 +414,138 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
     }
 
     return result.response;
+  }
+}
+
+function decisionPayload(body) {
+  // Upstream contract is exactly {state, questions}; never forward chat-only fields.
+  const src = (body && body.state !== undefined && body.questions && typeof body.questions === "object")
+    ? body
+    : (() => {
+        const messages = Array.isArray(body?.messages) ? body.messages : [];
+        const lastUser = [...messages].reverse().find((m) => m?.role === "user");
+        const text = typeof lastUser?.content === "string"
+          ? lastUser.content
+          : Array.isArray(lastUser?.content) ? lastUser.content.map((p) => p?.text || "").join("") : "";
+        if (!text) return null;
+        try { return JSON.parse(text); } catch { return null; }
+      })();
+  if (!src || typeof src !== "object" || !src.questions || typeof src.questions !== "object" || Array.isArray(src.questions)) return null;
+  return { state: src.state, questions: src.questions };
+}
+
+function decisionChatResponse(answers, model, stream, usage) {
+  // echo what the client asked for, not the bare upstream id
+  const content = JSON.stringify(answers);
+  const id = `chatcmpl-${Date.now().toString(36)}`;
+  const created = Math.floor(Date.now() / 1000);
+  const tokens = {
+    prompt_tokens: usage?.prompt_tokens || 0,
+    completion_tokens: usage?.completion_tokens || 0,
+  };
+  tokens.total_tokens = tokens.prompt_tokens + tokens.completion_tokens;
+  if (stream) {
+    const frame = (choices, extra = {}) =>
+      `data: ${JSON.stringify({ id, object: "chat.completion.chunk", created, model, choices, ...extra })}\n\n`;
+    const body =
+      frame([{ index: 0, delta: { role: "assistant", content }, finish_reason: null }]) +
+      frame([{ index: 0, delta: {}, finish_reason: "stop" }]) +
+      frame([], { usage: tokens }) +
+      "data: [DONE]\n\n";
+    return new Response(body, {
+      headers: { "Content-Type": "text/event-stream", "Cache-Control": "no-cache", "Access-Control-Allow-Origin": "*" },
+    });
+  }
+  return new Response(
+    JSON.stringify({
+      id, object: "chat.completion", created, model,
+      choices: [{ index: 0, message: { role: "assistant", content }, finish_reason: "stop" }],
+      usage: tokens,
+    }),
+    { headers: { "Content-Type": "application/json", "Access-Control-Allow-Origin": "*" } }
+  );
+}
+
+async function handleDecisionChat({ body, provider, model, log, apiKey, endpoint, requestedModel }) {
+  const payload = decisionPayload(body);
+  if (!payload) {
+    return errorResponse(
+      HTTP_STATUS.BAD_REQUEST,
+      'System One model: send {"state":...,"questions":{...}} as the request body, or as JSON in the last user message'
+    );
+  }
+  log.info("ROUTING", `Provider: ${provider}, Model: ${model}`);
+
+  const excludeConnectionIds = new Set();
+  let lastError = null;
+  let lastStatus = null;
+  let lastHeaders = null;
+
+  while (true) {
+    const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { requestedModel: model });
+    if (!credentials || credentials.allRateLimited) {
+      if (credentials?.allRateLimited) {
+        const errorMsg = lastError || credentials.lastError || "Unavailable";
+        const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
+        log.warn("SYSTEMONE", `[${provider}/${model}] ${errorMsg} (${credentials.retryAfterHuman})`);
+        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
+      }
+      if (excludeConnectionIds.size === 0) {
+        log.warn("AUTH", `No active credentials for provider: ${provider}`);
+        return errorResponse(HTTP_STATUS.NOT_FOUND, `No active credentials for provider: ${provider}`);
+      }
+      log.warn("SYSTEMONE", "No more accounts available", { provider });
+      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
+    }
+
+    log.info("AUTH", `\x1b[32mUsing ${provider} account: ${credentials.connectionName}\x1b[0m`);
+    const refreshed = await checkAndRefreshToken(provider, credentials);
+
+    const result = await handleSystemoneCore({
+      body: payload,
+      modelInfo: { provider, model },
+      credentials: refreshed,
+      log,
+      onRequestSuccess: async () => {
+        await clearAccountError(credentials.connectionId, credentials, model);
+      },
+    });
+
+    if (result.success) {
+      const data = await result.response.json().catch(() => null);
+      if (!data?.answers) {
+        return errorResponse(HTTP_STATUS.BAD_GATEWAY, `[${provider}/${model}] Decision response missing answers`);
+      }
+      if (result.usage) {
+        saveRequestUsage({
+          provider,
+          model,
+          connectionId: credentials.connectionId,
+          apiKey,
+          endpoint,
+          tokens: {
+            ...result.usage,
+            total_tokens: result.usage.prompt_tokens + result.usage.completion_tokens,
+          },
+          status: "success",
+        }).catch(() => {});
+      }
+      const echoModel = requestedModel || `${provider}/${model}`;
+      return decisionChatResponse(data.answers, echoModel, body?.stream === true, result.usage);
+    }
+
+    // Same fallback contract as handleSingleModelChat: only the breaker decides
+    // whether to move to the next account; a non-quota 4xx returns the upstream body as-is.
+    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
+    if (shouldFallback) {
+      log.warn("FALLBACK", `\x1b[33mACC:${credentials.connectionName} UNAVAILABLE (${result.status}) \x1b[0m? NEXT ACCOUNT`);
+      excludeConnectionIds.add(credentials.connectionId);
+      lastError = result.error;
+      lastStatus = result.status;
+      lastHeaders = upstreamResponseHeaders(result.response?.headers);
+      continue;
+    }
+    if (result.response) return result.response;
+    return errorResponse(result.status || HTTP_STATUS.BAD_GATEWAY, `[${provider}/${model}] ${result.error}`);
   }
 }

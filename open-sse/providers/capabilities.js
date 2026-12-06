@@ -295,6 +295,12 @@ export const PROVIDER_CAPABILITIES = {
   // tokens (issue #5097). Cap the published context window at 330000 so clients
   // (VS Code Copilot etc.) compact correctly instead of hard-failing mid-session.
   "opencode": {
+    // System One decision model ({state, questions} -> calibrated answers). The floor
+    // enables tools by default; combo seats aggregate per-seat caps into /v1/models, so a
+    // combo containing this model would otherwise publish tools:true.
+    // Limits are deliberately not pinned here: step-1 overrides return early and the
+    // catalog could never correct them, and no upstream figure is known for this id.
+    "jev-1.13-free": { tools: false, reasoning: false, vision: false, search: false },
     "mimo-v2.6-flash-free": { vision: true, audioInput: true, videoInput: true, reasoning: true, thinkingFormat: "openai", thinkingCanDisable: true, contextWindow: 1048576, maxOutput: 131072 },
     "deepseek-v4.1-flash-free": { vision: true, reasoning: true, thinkingFormat: "deepseek", contextWindow: 330000, maxOutput: 128000 },
     // 同一个模型的连字符写法也必须落在同一条覆盖上，否则两个 id 报不同的 maxOutput

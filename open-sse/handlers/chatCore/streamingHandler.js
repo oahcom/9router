@@ -8,8 +8,15 @@ import { buildAbortedResponsesTerminalBytes } from "../../utils/responsesStreamH
 import { buildStreamErrorBytes } from "../../utils/streamHelpers.js";
 import { buildRequestDetail, extractRequestConfig, saveUsageStats, formatDoneLine } from "./requestDetail.js";
 import { saveRequestDetail } from "@/lib/usageDb.js";
+import { boundedSerializeField } from "@/lib/db/helpers/boundedJson.js";
 import { SSE_HEADERS_CORS as SSE_HEADERS } from "../../utils/sseConstants.js";
 import { upstreamResponseHeaders } from "../../utils/upstreamHeaders.js";
+
+function getTelemetrySnapshotBudget() {
+  const kb = parseInt(process.env.OBSERVABILITY_MAX_JSON_SIZE || "5", 10);
+  const configuredBytes = Number.isFinite(kb) && kb > 0 ? kb * 1024 : 5 * 1024;
+  return Math.max(configuredBytes, 16 * 1024);
+}
 
 // Codex returns Responses API SSE → which client format to translate INTO, by request sourceFormat.
 // Gemini-family all map to ANTIGRAVITY decoder; unknown sources fall back to OPENAI.
@@ -97,6 +104,14 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
   const stallTimeoutMs = PROVIDERS[provider]?.stallTimeoutMs || STREAM_STALL_TIMEOUT_MS;
   const transformedBody = pipeWithDisconnect(providerResponse, transformStream, streamController, onAbortTerminal, stallTimeoutMs);
 
+  if (typeof onStreamComplete?.release === "function" && streamController?.signal) {
+    if (streamController.signal.aborted) {
+      onStreamComplete.release();
+    } else {
+      streamController.signal.addEventListener("abort", onStreamComplete.release, { once: true });
+    }
+  }
+
   saveRequestDetail(buildRequestDetail({
     provider, model, connectionId,
     latency: { ttft: 0, total: Date.now() - requestStartTime },
@@ -122,6 +137,19 @@ export async function handleStreamingResponse({ providerResponse, provider, mode
  */
 export function buildOnStreamComplete({ provider, model, connectionId, apiKey, requestStartTime, body, stream, finalBody, translatedBody, clientRawRequest, pxpipe, reqId, reqTag, log }) {
   const streamDetailId = `${Date.now()}-${Math.random().toString(36).slice(2, 11)}`;
+  // Pre-bound telemetry snapshots so multi-MB request bodies can be GC'd while
+  // the SSE stream is still in flight, and release them on completion or abort.
+  const snapshotBudget = getTelemetrySnapshotBudget();
+  let requestSnapshot = boundedSerializeField(extractRequestConfig(body, stream), snapshotBudget);
+  let providerRequestSnapshot = (finalBody || translatedBody)
+    ? boundedSerializeField(finalBody || translatedBody, snapshotBudget)
+    : null;
+  const endpoint = clientRawRequest?.endpoint;
+
+  const release = () => {
+    requestSnapshot = null;
+    providerRequestSnapshot = null;
+  };
 
   const onStreamComplete = (contentObj, usage, ttftAt) => {
     const latency = {
@@ -130,13 +158,16 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     };
     const safeContent = contentObj?.content || "[Empty streaming response]";
     const safeThinking = contentObj?.thinking || null;
+    const reqForDetail = requestSnapshot;
+    const provReqForDetail = providerRequestSnapshot;
+    release();
 
     saveRequestDetail(buildRequestDetail({
       provider, model, connectionId,
       latency,
       tokens: usage || { prompt_tokens: 0, completion_tokens: 0 },
-      request: extractRequestConfig(body, stream),
-      providerRequest: finalBody || translatedBody || null,
+      request: reqForDetail,
+      providerRequest: provReqForDetail,
       providerResponse: safeContent,
       response: { content: safeContent, thinking: safeThinking, type: "streaming" },
       pxpipe,
@@ -146,9 +177,10 @@ export function buildOnStreamComplete({ provider, model, connectionId, apiKey, r
     });
 
     // Persist stream usage to DB (no console line; the "📊 done" line below is authoritative)
-    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint: clientRawRequest?.endpoint, label: "STREAM USAGE", silent: true });
+    saveUsageStats({ provider, model, tokens: usage, connectionId, apiKey, endpoint, label: "STREAM USAGE", silent: true });
     if (log?.line) log.line(reqTag, "📊", formatDoneLine({ usage, latency, reqId }));
   };
+  onStreamComplete.release = release;
 
   return { onStreamComplete, streamDetailId };
 }

@@ -84,8 +84,43 @@ export function createSSEStream(options = {}) {
     : null;
 
   let totalContentLength = 0;
+  const MAX_TELEMETRY_ACCUMULATED_CHARS = 64 * 1024;
+  const TELEMETRY_TRUNCATED_SUFFIX = "\n[...truncated for telemetry]";
   let accumulatedContent = "";
   let accumulatedThinking = "";
+  let contentTelemetryTruncated = false;
+  let thinkingTelemetryTruncated = false;
+
+  const appendContentTelemetry = (text) => {
+    if (contentTelemetryTruncated || !text) return;
+    const remaining = MAX_TELEMETRY_ACCUMULATED_CHARS - accumulatedContent.length;
+    if (text.length <= remaining) {
+      accumulatedContent += text;
+    } else {
+      if (remaining > 0) accumulatedContent += text.slice(0, remaining);
+      accumulatedContent += TELEMETRY_TRUNCATED_SUFFIX;
+      contentTelemetryTruncated = true;
+    }
+  };
+
+  const appendThinkingTelemetry = (text) => {
+    if (thinkingTelemetryTruncated || !text) return;
+    const remaining = MAX_TELEMETRY_ACCUMULATED_CHARS - accumulatedThinking.length;
+    if (text.length <= remaining) {
+      accumulatedThinking += text;
+    } else {
+      if (remaining > 0) accumulatedThinking += text.slice(0, remaining);
+      accumulatedThinking += TELEMETRY_TRUNCATED_SUFFIX;
+      thinkingTelemetryTruncated = true;
+    }
+  };
+
+  const releaseStreamBuffers = () => {
+    if (completionFlushTimer) { clearTimeout(completionFlushTimer); completionFlushTimer = null; }
+    accumulatedContent = "";
+    accumulatedThinking = "";
+    buffer = "";
+  };
   let ttftAt = null;
   let sseLineCount = 0;
   let sseEmittedCount = 0;
@@ -132,6 +167,7 @@ export function createSSEStream(options = {}) {
         thinking: accumulatedThinking
       }, finalUsage, ttftAt);
     }
+    releaseStreamBuffers();
   };
 
   // Emit the deferred response.completed now — at [DONE], or when the watchdog
@@ -261,11 +297,11 @@ export function createSSEStream(options = {}) {
               const reasoning = delta?.reasoning_content;
               if (content && typeof content === "string") {
                 totalContentLength += content.length;
-                accumulatedContent += content;
+                appendContentTelemetry(content);
               }
               if (reasoning && typeof reasoning === "string") {
                 totalContentLength += reasoning.length;
-                accumulatedThinking += reasoning;
+                appendThinkingTelemetry(reasoning);
               }
 
               const extracted = extractUsage(parsed);
@@ -364,23 +400,23 @@ export function createSSEStream(options = {}) {
         // Claude format - content
         if (parsed.delta?.text) {
           totalContentLength += parsed.delta.text.length;
-          accumulatedContent += parsed.delta.text;
+          appendContentTelemetry(parsed.delta.text);
         }
         // Claude format - thinking
         if (parsed.delta?.thinking) {
           totalContentLength += parsed.delta.thinking.length;
-          accumulatedThinking += parsed.delta.thinking;
+          appendThinkingTelemetry(parsed.delta.thinking);
         }
         
         // OpenAI format - content
         if (parsed.choices?.[0]?.delta?.content) {
           totalContentLength += parsed.choices[0].delta.content.length;
-          accumulatedContent += parsed.choices[0].delta.content;
+          appendContentTelemetry(parsed.choices[0].delta.content);
         }
         // OpenAI format - reasoning
         if (parsed.choices?.[0]?.delta?.reasoning_content) {
           totalContentLength += parsed.choices[0].delta.reasoning_content.length;
-          accumulatedThinking += parsed.choices[0].delta.reasoning_content;
+          appendThinkingTelemetry(parsed.choices[0].delta.reasoning_content);
         }
         
         // Gemini format
@@ -390,9 +426,9 @@ export function createSSEStream(options = {}) {
               totalContentLength += part.text.length;
               // Check if this is thinking content
               if (part.thought === true) {
-                accumulatedThinking += part.text;
+                appendThinkingTelemetry(part.text);
               } else {
-                accumulatedContent += part.text;
+                appendContentTelemetry(part.text);
               }
             }
           }
@@ -578,6 +614,10 @@ export function createSSEStream(options = {}) {
         console.log("Error in flush:", error);
         finalizeStream();
       }
+    },
+
+    cancel() {
+      releaseStreamBuffers();
     }
   });
 }

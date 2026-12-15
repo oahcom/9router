@@ -3,6 +3,107 @@ const isNode = typeof process !== "undefined" && process.versions?.node && typeo
 
 // Check if logging is enabled via environment variable (default: false)
 const LOGGING_ENABLED = typeof process !== "undefined" && process.env?.ENABLE_REQUEST_LOGS === 'true';
+const DEFAULT_REQUEST_LOG_MAX_BYTES = 1024 * 1024; // 1 MiB safety cap per debug log entry
+
+function getLogMaxBytes() {
+  const parsed = typeof process !== "undefined"
+    ? parseInt(process.env?.REQUEST_LOG_MAX_BYTES || "", 10)
+    : NaN;
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : DEFAULT_REQUEST_LOG_MAX_BYTES;
+}
+
+function safeBoundedJsonForLog(data, maxBytes = getLogMaxBytes()) {
+  let out = "";
+  let preview = "";
+  let totalSize = 0;
+  let exceeded = false;
+  const ancestors = new Set();
+  const previewLimit = 200;
+
+  const append = (tok) => {
+    totalSize += tok.length;
+    if (preview.length < previewLimit) {
+      preview += tok.slice(0, previewLimit - preview.length);
+    }
+    if (!exceeded) {
+      if (totalSize > maxBytes) {
+        exceeded = true;
+        out = "";
+      } else {
+        out += tok;
+      }
+    }
+  };
+
+  const appendStr = (s) => {
+    if (!exceeded && s.length <= maxBytes - totalSize) {
+      append(JSON.stringify(s));
+      return;
+    }
+    if (preview.length < previewLimit) {
+      const rem = previewLimit - preview.length;
+      preview += JSON.stringify(s.slice(0, rem)).slice(0, rem);
+    }
+    totalSize += s.length + 2;
+    if (!exceeded && totalSize > maxBytes) {
+      exceeded = true;
+      out = "";
+    }
+  };
+
+  const visit = (v, depth) => {
+    if (exceeded) return;
+    if (v === null) { append("null"); return; }
+    const t = typeof v;
+    if (t === "string") { appendStr(v); return; }
+    if (t === "number") { append(Number.isFinite(v) ? String(v) : "null"); return; }
+    if (t === "boolean") { append(v ? "true" : "false"); return; }
+    if (t === "bigint") { appendStr(String(v)); return; }
+    if (t !== "object") { append("null"); return; }
+    if (ancestors.has(v)) { appendStr("[Circular]"); return; }
+    if (depth >= 32) { appendStr("[MaxDepth]"); return; }
+    ancestors.add(v);
+    try {
+      if (Array.isArray(v)) {
+        append("[");
+        for (let i = 0; i < v.length && !exceeded; i++) {
+          if (i > 0) append(",");
+          visit(v[i], depth + 1);
+        }
+        append("]");
+      } else {
+        append("{");
+        let first = true;
+        for (const k of Object.keys(v)) {
+          if (exceeded) break;
+          let val;
+          try { val = v[k]; } catch { val = "[Unserializable]"; }
+          if (val === undefined || typeof val === "function" || typeof val === "symbol") continue;
+          if (!first) append(",");
+          first = false;
+          appendStr(k);
+          append(":");
+          visit(val, depth + 1);
+        }
+        append("}");
+      }
+    } finally {
+      ancestors.delete(v);
+    }
+  };
+
+  try {
+    visit(data ?? null, 0);
+    if (!exceeded) return out;
+    return JSON.stringify({
+      _truncated: true,
+      _maxBytes: maxBytes,
+      _preview: Buffer.from(preview, "utf8").toString("utf8")
+    });
+  } catch (err) {
+    return JSON.stringify({ _degraded: true, _error: String(err?.message || err).slice(0, 200) });
+  }
+}
 
 let fs = null;
 let path = null;
@@ -63,7 +164,7 @@ function writeJsonFile(sessionPath, filename, data) {
   
   try {
     const filePath = path.join(sessionPath, filename);
-    fs.writeFileSync(filePath, JSON.stringify(data, null, 2));
+    fs.writeFileSync(filePath, safeBoundedJsonForLog(data));
   } catch (err) {
     console.log(`[LOG] Failed to write ${filename}:`, err.message);
   }
@@ -253,7 +354,7 @@ export function logError(provider, { error, url, model, requestBody }) {
       requestBody
     };
     
-    fs.appendFileSync(logPath, JSON.stringify(logEntry) + "\n");
+    fs.appendFileSync(logPath, safeBoundedJsonForLog(logEntry) + "\n");
   } catch (err) {
     console.log("[LOG] Failed to write error log:", err.message);
   }

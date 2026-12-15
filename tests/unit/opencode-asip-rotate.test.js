@@ -40,7 +40,11 @@ vi.mock("../../open-sse/utils/asipRotate.js", () => ({
 }));
 
 import { getExecutor } from "../../open-sse/executors/index.js";
-import { resetEgressState } from "../../open-sse/utils/egress.js";
+import {
+  identifyFixedEgress,
+  markEgressCooling,
+  resetEgressState,
+} from "../../open-sse/utils/egress.js";
 
 const MODEL = "deepseek-v4.1-flash-free";
 
@@ -555,5 +559,170 @@ describe("asip rotation onto the proxy-pool gate (slot-7)", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(result.response.status).toBe(429);
+  });
+});
+describe("line-unknown rotation evidence", () => {
+  it("does not retry a 429 using a retained historical switchedAt", async () => {
+    // The daemon can preserve the prior slot's switched_at while line_unknown is
+    // true and no healthy target exists. A recent historical timestamp is not a
+    // proof that this request moved to another egress.
+    fetchMock.mockResolvedValueOnce(rateLimited()).mockResolvedValueOnce(ok());
+    rotateMock.mockResolvedValueOnce({
+      switched: false,
+      switchedAt: Date.now(),
+      reason: "no_healthy_slot",
+      lineUnknown: true,
+      restartRequired: false,
+      switchToUrl: null,
+      switchToNode: null,
+      switchToEgress: null,
+    });
+
+    const result = await run("line-unknown-stale-time");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.response.status).toBe(429);
+    expect(bumpMock).not.toHaveBeenCalled();
+  });
+
+  it("does not bypass a confirmed egress cooldown on line-unknown coalesced response", async () => {
+    const pool = { ...soloPool(), vercelRelayUrl: "https://relay.example" };
+    const egress = identifyFixedEgress("https://example.com", pool);
+    markEgressCooling(egress, 60_000);
+    rotateMock.mockResolvedValue({
+      switched: false,
+      switchedAt: Date.now(),
+      reason: "coalesced",
+      lineUnknown: true,
+      restartRequired: false,
+      switchToUrl: null,
+      switchToNode: null,
+      switchToEgress: null,
+    });
+
+    const result = await run("line-unknown-cooled", pool);
+
+    expect(rotateMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.response.status).toBe(429);
+  });
+});
+describe("line-unknown retry-loop continuation", () => {
+  it("stops when a later rotation only returns a historical line-unknown timestamp", async () => {
+    fetchMock.mockResolvedValueOnce(rateLimited()).mockResolvedValueOnce(rateLimited()).mockResolvedValueOnce(ok());
+    rotateMock
+      .mockResolvedValueOnce({
+        switched: true,
+        switchedAt: Date.now(),
+        reason: "ok",
+        switchToUrl: "http://127.0.0.1:7894",
+        switchToEgress: "2606:slot4::1",
+      })
+      .mockResolvedValueOnce({
+        switched: false,
+        switchedAt: Date.now(),
+        reason: "coalesced",
+        lineUnknown: true,
+        restartRequired: false,
+        // Echoes the current attempt's port; it is not a new target.
+        switchToUrl: "http://127.0.0.1:7894",
+        switchToNode: null,
+        switchToEgress: null,
+      });
+
+    const result = await run("line-unknown-next-hop");
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    // The bounded slot-7 fallback still asks once for a different pool node;
+    // it does not replay the request without explicit target evidence.
+    expect(rotateMock).toHaveBeenCalledTimes(3);
+    expect(result.response.status).toBe(429);
+  });
+});
+
+describe("distinct target and legacy line_ok evidence", () => {
+  it("does not treat the current port echoed by line_unknown as a new target on local cooldown", async () => {
+    const pool = { ...soloPool(), vercelRelayUrl: "https://relay.example" };
+    const egress = identifyFixedEgress("https://example.com", pool);
+    markEgressCooling(egress, 60_000);
+    rotateMock.mockResolvedValueOnce({
+      switched: false,
+      switchedAt: Date.now(),
+      reason: "coalesced",
+      lineUnknown: true,
+      restartRequired: false,
+      switchToUrl: "http://solo.example:8080",
+      switchToNode: null,
+      switchToEgress: null,
+    });
+
+    const result = await run("line-unknown-same-port-cooldown", pool);
+
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(result.response.status).toBe(429);
+  });
+
+  it("does not replay an initial 429 when line_unknown only echoes the current port", async () => {
+    fetchMock.mockResolvedValueOnce(rateLimited()).mockResolvedValueOnce(ok());
+    rotateMock.mockResolvedValueOnce({
+      switched: false,
+      switchedAt: Date.now(),
+      reason: "coalesced",
+      lineUnknown: true,
+      restartRequired: false,
+      switchToUrl: "http://solo.example:8080",
+      switchToNode: null,
+      switchToEgress: null,
+    });
+
+    const result = await run("line-unknown-same-port-initial");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.response.status).toBe(429);
+  });
+
+  it("does not replay an initial 429 on legacy line_ok even with a recent historical timestamp", async () => {
+    fetchMock.mockResolvedValueOnce(rateLimited()).mockResolvedValueOnce(ok());
+    rotateMock.mockResolvedValueOnce({
+      switched: false,
+      switchedAt: Date.now(),
+      reason: "line_ok",
+      lineUnknown: false,
+      restartRequired: false,
+      switchToUrl: null,
+      switchToNode: null,
+      switchToEgress: null,
+      activeEgress: null,
+    });
+
+    const result = await run("legacy-line-ok");
+
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.response.status).toBe(429);
+  });
+});
+
+describe("legacy line_ok local cooldown compatibility", () => {
+  it("still allows a same-egress reconnect before locally rejecting a cooled egress", async () => {
+    const pool = { ...soloPool(), vercelRelayUrl: "https://relay.example" };
+    const egress = identifyFixedEgress("https://example.com", pool);
+    markEgressCooling(egress, 60_000);
+    rotateMock.mockResolvedValueOnce({
+      switched: false,
+      switchedAt: 0,
+      reason: "line_ok",
+      lineUnknown: false,
+      restartRequired: false,
+      switchToUrl: null,
+      switchToNode: null,
+      switchToEgress: null,
+    });
+    fetchMock.mockResolvedValueOnce(ok());
+
+    const result = await run("legacy-line-ok-local-cooldown", pool);
+
+    expect(rotateMock).toHaveBeenCalledTimes(1);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(result.response.status).toBe(200);
   });
 });

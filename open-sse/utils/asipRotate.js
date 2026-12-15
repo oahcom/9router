@@ -374,6 +374,29 @@ export async function rotateEgress(
     bumpEgressGeneration(proxyUrl, { force: true });
     proxyCooldowns.clear();
   }
+  // daemon _slot_redirect_payload 在 boot grace 期间可以返回
+  // reason="no_healthy_slot" + line_unknown=true + restart_required=false，
+  // 并保留槽位历史 switched_at。无显式 switch_to_* 时必须归一为确定性 no-switch，
+  // 清零 switchedAt，防止任何调用方误把历史时间戳当成新鲜换线证据。
+  const noHealthySlot = restartRequired
+    || (res.reason === "no_healthy_slot"
+        && !res.switch_to_url && !res.switch_to_node && !res.switch_to_egress);
+  if (noHealthySlot) {
+    return {
+      switchToUrl: null,
+      switchToPool: null,
+      switchToEgress: null,
+      switchToNode: null,
+      switched: false,
+      switchedAt: 0,
+      reason: "no_healthy_slot",
+      lineChanged: false,
+      lineUnknown: Boolean(res.line_unknown),
+      restartRequired,
+      avoidPortUntil: Number.isFinite(Number(res.avoid_port_until))
+        ? Number(res.avoid_port_until) * 1000 : 0,
+    };
+  }
   // asip 说「这次不知道出口是谁」（无健康备槽 / 并发抢锁）：不要碰本地记录。
   // 那一瞬间 selector 正在被另一次切换改写，读到的任何身份都是旧的；写进去
   // 就是用旧线覆盖真相，下一条 429 会带着错误出口去回溯。
@@ -387,14 +410,10 @@ export async function rotateEgress(
       switchToNode: res.switch_to_node || null,
       switched: false,
       switchedAt: Math.round(Number(res.switched_at || 0) * 1000),
-      // 要自重启时统一改口成 no_healthy_slot。旧版 asip 在无健康备槽时仍回
-      // reason=ok/coalesced，opencode 的 429 早退分支会把它们当「换过线了，
-      // 重连再试一次」—— 明明没有可用闸口，还要在刚烧掉的原端口上多打一发，
-      // 而 1s 后本进程就退出了。在这里归一，三条 executor 调用路径一次覆盖。
-      reason: restartRequired ? "no_healthy_slot" : (res.reason || "coalesced"),
+      reason: res.reason || "coalesced",
       lineChanged: false,
       lineUnknown: true,
-      restartRequired,
+      restartRequired: false,
       avoidPortUntil: Number.isFinite(Number(res.avoid_port_until))
         ? Number(res.avoid_port_until) * 1000 : 0,
     };

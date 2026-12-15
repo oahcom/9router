@@ -184,7 +184,10 @@ export class BaseExecutor {
     const proxyUrl = proxyOptions?.url ?? proxyOptions?.connectionProxyUrl ?? null;
     const res = await rotateEgress("transport", { signal, proxyUrl });
     // switched=false 可能只是并发合并（别人刚换过），switchedAt 才能证明「确实换过」。
-    const rotated = Boolean(res?.switched) || Number(res?.switchedAt || 0) > 0;
+    const rotated = !res?.restartRequired
+      && !res?.lineUnknown
+      && res?.reason !== "no_healthy_slot"
+      && (Boolean(res?.switched) || Number(res?.switchedAt || 0) > 0);
     log?.warn?.(
       "EGRESS",
       `connect timeout on ${url} -> asip rotate ${rotated ? res.reason : res?.reason || "unavailable"}`
@@ -249,8 +252,11 @@ export class BaseExecutor {
       // asip 证明过「这条请求发出之后线被换过」：同端口重连拿到的就是新地址。
       // already_retired 本身就是这个结论（它只在 exit ledger 里这条地址的退役
       // 时刻晚于请求发出时才回），switchedAt 反而是更早的时刻，不能拿来否决。
-      const lineMoved = res.reason === "already_retired"
-        || Number(res.switchedAt || 0) >= requestStartedAt;
+      const lineMoved = !res.lineUnknown
+        && res.reason !== "no_healthy_slot"
+        && res.reason !== "line_ok"
+        && (res.reason === "already_retired"
+            || Number(res.switchedAt || 0) >= requestStartedAt);
       if (lineMoved) {
         log?.warn?.(
           "EGRESS",

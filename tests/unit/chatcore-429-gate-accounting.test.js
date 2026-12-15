@@ -5,8 +5,10 @@
 import { describe, it, expect, vi, beforeEach } from "vitest";
 import "../translator/registerAll.js";
 
-const { executeMock, rotateMock } = vi.hoisted(() => ({
+const { asipEnabledMock, executeMock, refreshMock, rotateMock } = vi.hoisted(() => ({
+  asipEnabledMock: vi.fn(() => true),
   executeMock: vi.fn(),
+  refreshMock: vi.fn(),
   rotateMock: vi.fn(async () => ({
     switched: true,
     switchedAt: Date.now(),
@@ -16,14 +18,18 @@ const { executeMock, rotateMock } = vi.hoisted(() => ({
 }));
 
 vi.mock("../../open-sse/executors/index.js", () => ({
-  getExecutor: () => ({ noAuth: true, execute: executeMock }),
+  getExecutor: (provider) => ({
+    noAuth: provider !== "github",
+    execute: executeMock,
+    refreshCredentials: refreshMock,
+  }),
 }));
 
 // asipRotate 被 chatCore / proxyFetch / base.js 共用 —— mock 工厂一次补齐
 // 全部导出，漏一项就会在传递加载时报 "No X export is defined on the mock"。
 vi.mock("../../open-sse/utils/asipRotate.js", () => ({
   rotateEgress: rotateMock,
-  asipRotationEnabled: () => true,
+  asipRotationEnabled: () => asipEnabledMock(),
   asipEgressForPort: async () => ({ egress: null, since: null }),
   currentAsipEgress: () => null,
   currentAsipEgressSince: () => null,
@@ -202,6 +208,7 @@ describe("chatCore 429 accounting gate (A1 predicate)", () => {
 describe("terminal 429 synthesized to 503 (zero-429 red line)", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    asipEnabledMock.mockReturnValue(true);
   });
 
   it("local gate terminal 429 → client gets synthetic 503 with Retry-After preserved", async () => {
@@ -243,5 +250,232 @@ describe("terminal 429 synthesized to 503 (zero-429 red line)", () => {
     });
     expect(result.status).toBe(500);
     expect(result.response.headers.get("x-transport-failure")).toBeNull();
+  });
+
+  it("ASIP disabled: ordinary upstream 429 stays 429 and never attempts rotation", async () => {
+    asipEnabledMock.mockReturnValue(false);
+    const { result } = await run429({
+      connectionProxyEnabled: true,
+      connectionProxyUrl: "http://127.0.0.1:7892",
+    });
+    expect(result.status).toBe(429);
+    expect(result.response.status).toBe(429);
+    expect(rotateMock).not.toHaveBeenCalled();
+  });
+});
+
+
+describe("GitHub token-refresh rate limit is terminal and does not rotate egress", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    refreshMock.mockReset();
+  });
+
+  it("returns a synthetic 503 with rate-limit metadata and clears the stale Copilot token", async () => {
+    const resetAt = Math.ceil((Date.now() + 90_000) / 1000);
+    const partialCredentials = {
+      accessToken: "github-access-new",
+      refreshToken: "github-refresh-new",
+      copilotToken: null,
+      copilotTokenExpiresAt: null,
+      providerSpecificData: { copilotToken: null, copilotTokenExpiresAt: null },
+    };
+    const refreshGitHubCredentials = vi.fn(async () => ({
+      attempted: true,
+      refreshed: false,
+      blocked: true,
+      credentials: partialCredentials,
+      failure: {
+        status: 429,
+        rateLimited: true,
+        retryAfterMs: 90_000,
+        resetsAtMs: resetAt * 1000,
+        message: "GitHub Copilot token refresh rate-limited",
+        headers: {
+          "retry-after": "90",
+          "x-ratelimit-remaining": "0",
+          "x-ratelimit-reset": String(resetAt),
+        },
+      },
+    }));
+    executeMock.mockResolvedValueOnce({
+      response: new Response(JSON.stringify({ error: { message: "unauthorized" } }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      }),
+      url: "https://api.github.com/copilot_internal/v2/token",
+      headers: {},
+      transformedBody: null,
+    });
+
+    const credentials = {
+      connectionId: "github-connection-1",
+      accessToken: "github-access-old",
+      refreshToken: "github-refresh-old",
+      copilotToken: "copilot-token-old",
+      providerSpecificData: { copilotToken: "copilot-token-old" },
+    };
+    const log = { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), line: vi.fn(), errorLine: vi.fn() };
+    const result = await handleChatCore({
+      body: { model: "copilot-test", stream: false, messages: [{ role: "user", content: "hello" }] },
+      modelInfo: { provider: "github", model: "copilot-test" },
+      credentials,
+      log,
+      connectionId: "github-connection-1",
+      refreshGitHubCredentials,
+      rtkEnabled: false,
+      cavemanEnabled: false,
+      ponytailEnabled: false,
+      clientRawRequest: {
+        endpoint: "/v1/chat/completions",
+        body: {},
+        headers: { accept: "application/json" },
+      },
+    });
+
+    expect(result.status).toBe(503);
+    expect(result.response.status).toBe(503);
+    expect(result.response.headers.get("retry-after")).toBe("90");
+    expect(result.response.headers.get("x-ratelimit-remaining")).toBe("0");
+    expect(result.response.headers.get("x-transport-failure")).toBe("token-refresh-rate-limited");
+    expect(executeMock).toHaveBeenCalledTimes(1);
+    expect(refreshGitHubCredentials).toHaveBeenCalledTimes(1);
+    expect(refreshMock).not.toHaveBeenCalled();
+    expect(rotateMock).not.toHaveBeenCalled();
+    expect(credentials).toMatchObject(partialCredentials);
+    expect(log.info.mock.calls.some((call) => String(call[1]).includes("TOKEN REFRESHED"))).toBe(false);
+    expect(log.line.mock.calls.some((call) => call.some((arg) => String(arg).includes("TOKEN REFRESHED")))).toBe(false);
+  });
+});
+
+describe("proactive GitHub token-refresh block", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+    asipEnabledMock.mockReturnValue(false);
+  });
+
+  it("persistence failure after OAuth rotation fails closed without an upstream request", async () => {
+    const result = await handleChatCore({
+      body: { model: "copilot-test", stream: false, messages: [{ role: "user", content: "hello" }] },
+      modelInfo: { provider: "github", model: "copilot-test" },
+      credentials: {
+        connectionId: "github-connection-write-failure",
+        _tokenRefreshBlocked: {
+          status: 503,
+          rateLimited: false,
+          resetsAtMs: null,
+          headers: {},
+          message: "GitHub OAuth/Copilot credentials rotated but could not be persisted after retries",
+        },
+      },
+      log: null,
+      connectionId: "github-connection-write-failure",
+      clientRawRequest: { endpoint: "/v1/chat/completions", body: {}, headers: { accept: "application/json" } },
+    });
+
+    expect(result.status).toBe(503);
+    expect(executeMock).not.toHaveBeenCalled();
+    expect(refreshMock).not.toHaveBeenCalled();
+    expect(rotateMock).not.toHaveBeenCalled();
+  });
+
+  it("returns retryable 503 before sending a provider request or rotating egress", async () => {
+    const result = await handleChatCore({
+      body: { model: "copilot-test", stream: false, messages: [{ role: "user", content: "hello" }] },
+      modelInfo: { provider: "github", model: "copilot-test" },
+      credentials: {
+        connectionId: "github-connection-1",
+        _tokenRefreshBlocked: {
+          status: 429,
+          rateLimited: true,
+          resetsAtMs: Date.now() + 90_000,
+          headers: { "retry-after": "90", "x-ratelimit-remaining": "0" },
+          message: "GitHub Copilot token refresh rate-limited",
+        },
+      },
+      log: null,
+      connectionId: "github-connection-1",
+      clientRawRequest: { endpoint: "/v1/chat/completions", body: {}, headers: { accept: "application/json" } },
+    });
+
+    expect(result.status).toBe(503);
+    expect(result.response.status).toBe(503);
+    expect(result.response.headers.get("retry-after")).toBe("90");
+    expect(result.response.headers.get("x-transport-failure")).toBe("token-refresh-rate-limited");
+    expect(executeMock).not.toHaveBeenCalled();
+    expect(refreshMock).not.toHaveBeenCalled();
+    expect(rotateMock).not.toHaveBeenCalled();
+  });
+});
+
+describe("GitHub request-time credential refresh locking", () => {
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  it("coalesces concurrent 401 refreshes through the shared refresh transaction", async () => {
+    let executionCount = 0;
+    executeMock.mockImplementation(async () => {
+      executionCount += 1;
+      const unauthorized = executionCount <= 2;
+      return {
+        response: new Response(JSON.stringify(unauthorized
+          ? { error: { message: "bad Copilot token" } }
+          : { choices: [{ message: { role: "assistant", content: "ok" } }] }), {
+          status: unauthorized ? 401 : 200,
+          headers: { "content-type": "application/json" },
+        }),
+        url: "https://api.github.com/copilot/chat/completions",
+        headers: {},
+        transformedBody: null,
+      };
+    });
+    refreshMock.mockImplementation(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      return {
+        accessToken: "github-access-new",
+        refreshToken: "github-refresh-new",
+        copilotToken: "copilot-token-new",
+        providerSpecificData: { copilotToken: "copilot-token-new" },
+      };
+    });
+    let sharedRefresh;
+    const refreshGitHubCredentials = vi.fn(() => {
+      if (!sharedRefresh) {
+        sharedRefresh = refreshMock().then((credentials) => ({
+          attempted: true,
+          refreshed: true,
+          blocked: false,
+          credentials,
+        }));
+      }
+      return sharedRefresh;
+    });
+    const makeRequest = () => handleChatCore({
+      body: { model: "github/copilot-test", stream: false, messages: [{ role: "user", content: "hello" }] },
+      modelInfo: { provider: "github", model: "copilot-test" },
+      credentials: {
+        connectionId: "github-lock-test-connection",
+        accessToken: "github-access-old",
+        refreshToken: "github-refresh-old",
+        copilotToken: "copilot-token-old",
+        providerSpecificData: { copilotToken: "copilot-token-old" },
+      },
+      log: { debug: vi.fn(), info: vi.fn(), warn: vi.fn(), line: vi.fn(), errorLine: vi.fn() },
+      connectionId: "github-lock-test-connection",
+      refreshGitHubCredentials,
+      rtkEnabled: false,
+      cavemanEnabled: false,
+      ponytailEnabled: false,
+      clientRawRequest: { endpoint: "/v1/chat/completions", body: {}, headers: { accept: "application/json" } },
+    });
+
+    const [first, second] = await Promise.all([makeRequest(), makeRequest()]);
+
+    expect(refreshGitHubCredentials).toHaveBeenCalledTimes(2);
+    expect(refreshMock).toHaveBeenCalledTimes(1);
+    expect(executeMock).toHaveBeenCalledTimes(4);
+    expect(first.success).toBe(true);
+    expect(second.success).toBe(true);
   });
 });

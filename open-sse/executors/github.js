@@ -11,7 +11,80 @@ import { proxyAwareFetch } from "../utils/proxyFetch.js";
 import { stripUnsupportedParams } from "../translator/concerns/paramSupport.js";
 import { SSE_DONE } from "../utils/sseConstants.js";
 import { ANTHROPIC_API_VERSION } from "../providers/shared.js";
+import { parseRateLimitHeaders } from "../utils/error.js";
+import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
 import crypto from "crypto";
+
+function isGitHubRateLimited(status, headers, errorText = "") {
+  if (status === 429) return true;
+  if (status !== 403) return false;
+  const message = (() => {
+    try {
+      const parsed = JSON.parse(errorText);
+      return String(parsed.message || parsed.error_description || errorText);
+    } catch {
+      return errorText;
+    }
+  })();
+  const remaining = headers?.get?.("x-ratelimit-remaining")?.trim?.();
+  const rateLimitMessage = /rate limit|secondary rate limit|abuse detection/i.test(message);
+  return remaining === "0" || rateLimitMessage;
+}
+
+function tokenRefreshFailure(response, errorText, operation) {
+  const rateLimited = isGitHubRateLimited(response.status, response.headers, errorText);
+  const parsedHeaders = parseRateLimitHeaders(response.headers);
+  const retryAfterMs = parsedHeaders.retryAfterMs;
+  const resetsAtMs = rateLimited ? parsedHeaders.resetsAtMs : null;
+  return {
+    status: rateLimited ? 429 : response.status,
+    upstreamStatus: response.status,
+    rateLimited,
+    retryAfterMs,
+    resetsAtMs,
+    body: errorText,
+    headers: upstreamResponseHeaders(response.headers),
+    message: rateLimited
+      ? `GitHub ${operation} rate-limited`
+      : `GitHub ${operation} failed (HTTP ${response.status})`,
+  };
+}
+
+function tokenRefreshNetworkFailure(operation) {
+  return {
+    status: 502,
+    rateLimited: false,
+    retryAfterMs: null,
+    resetsAtMs: null,
+    body: "",
+    headers: {},
+    message: `GitHub ${operation} request failed`,
+  };
+}
+
+function clearCopilotToken(credentials, githubTokens = null) {
+  return {
+    accessToken: githubTokens?.accessToken ?? credentials.accessToken,
+    refreshToken: githubTokens?.refreshToken ?? credentials.refreshToken,
+    ...(githubTokens?.expiresIn !== undefined ? { expiresIn: githubTokens.expiresIn } : {}),
+    copilotToken: null,
+    copilotTokenExpiresAt: null,
+    providerSpecificData: {
+      ...(credentials.providerSpecificData || {}),
+      copilotToken: null,
+      copilotTokenExpiresAt: null,
+    },
+  };
+}
+
+function blockedTokenRefresh(credentials, failure, githubTokens = null) {
+  return {
+    kind: "token_refresh_blocked",
+    refreshComplete: false,
+    credentials: clearCopilotToken(credentials, githubTokens),
+    failure,
+  };
+}
 
 export class GithubExecutor extends BaseExecutor {
   constructor() {
@@ -354,15 +427,20 @@ export class GithubExecutor extends BaseExecutor {
       }, proxyOptions);
       if (!response.ok) {
         const errorText = await response.text();
-        log?.error?.("TOKEN", `Copilot token refresh failed: ${response.status} ${errorText}`);
-        return null;
+        const failure = tokenRefreshFailure(response, errorText, "Copilot token refresh");
+        log?.error?.("TOKEN", failure.message, { status: failure.status, rateLimited: failure.rateLimited });
+        return { ok: false, failure, transient: response.status >= 500 || response.status === 408 };
       }
       const data = await response.json();
+      if (!data?.token) {
+        log?.error?.("TOKEN", "Copilot token refresh returned no token");
+        return { ok: false, failure: tokenRefreshNetworkFailure("Copilot token refresh"), transient: true };
+      }
       log?.info?.("TOKEN", "Copilot token refreshed");
-      return { token: data.token, expiresAt: data.expires_at };
+      return { ok: true, token: data.token, expiresAt: data.expires_at };
     } catch (error) {
       log?.error?.("TOKEN", `Copilot refresh error: ${error.message}`);
-      return null;
+      return { ok: false, failure: tokenRefreshNetworkFailure("Copilot token refresh"), transient: true };
     }
   }
 
@@ -382,35 +460,72 @@ export class GithubExecutor extends BaseExecutor {
         headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
         body: new URLSearchParams(params)
       }, proxyOptions);
-      if (!response.ok) return null;
+      if (!response.ok) {
+        const errorText = await response.text();
+        const failure = tokenRefreshFailure(response, errorText, "GitHub OAuth refresh");
+        log?.error?.("TOKEN", failure.message, { status: failure.status, rateLimited: failure.rateLimited });
+        return { ok: false, failure, transient: response.status >= 500 || response.status === 408 };
+      }
       const tokens = await response.json();
+      if (!tokens?.access_token) {
+        log?.error?.("TOKEN", "GitHub OAuth refresh returned no access token");
+        return { ok: false, failure: tokenRefreshNetworkFailure("GitHub OAuth refresh"), transient: true };
+      }
       log?.info?.("TOKEN", "GitHub token refreshed");
-      return { accessToken: tokens.access_token, refreshToken: tokens.refresh_token || refreshToken, expiresIn: tokens.expires_in };
+      return {
+        ok: true,
+        accessToken: tokens.access_token,
+        refreshToken: tokens.refresh_token || refreshToken,
+        expiresIn: tokens.expires_in,
+      };
     } catch (error) {
       log?.error?.("TOKEN", `GitHub refresh error: ${error.message}`);
-      return null;
+      return { ok: false, failure: tokenRefreshNetworkFailure("GitHub OAuth refresh"), transient: true };
     }
   }
 
   async refreshCredentials(credentials, log, proxyOptions = null) {
-    let copilotResult = await this.refreshCopilotToken(credentials.accessToken, log, proxyOptions);
-
-    if (!copilotResult && credentials.refreshToken) {
-      const githubTokens = await this.refreshGitHubToken(credentials.refreshToken, log, proxyOptions);
-      if (githubTokens?.accessToken) {
-        copilotResult = await this.refreshCopilotToken(githubTokens.accessToken, log, proxyOptions);
-        if (copilotResult) {
-          return { ...githubTokens, copilotToken: copilotResult.token, copilotTokenExpiresAt: copilotResult.expiresAt };
-        }
-        return githubTokens;
-      }
+    const copilotResult = await this.refreshCopilotToken(credentials.accessToken, log, proxyOptions);
+    if (copilotResult.ok) {
+      return {
+        accessToken: credentials.accessToken,
+        refreshToken: credentials.refreshToken,
+        copilotToken: copilotResult.token,
+        copilotTokenExpiresAt: copilotResult.expiresAt,
+      };
     }
 
-    if (copilotResult) {
-      return { accessToken: credentials.accessToken, refreshToken: credentials.refreshToken, copilotToken: copilotResult.token, copilotTokenExpiresAt: copilotResult.expiresAt };
+    if (copilotResult.transient) return null;
+    if (copilotResult.failure.rateLimited) {
+      return blockedTokenRefresh(credentials, copilotResult.failure);
     }
 
-    return null;
+    // Only an auth rejection should trigger the GitHub OAuth refresh fallback.
+    if (![401, 403].includes(copilotResult.failure.status) || !credentials.refreshToken) {
+      return blockedTokenRefresh(credentials, copilotResult.failure);
+    }
+
+    const githubTokens = await this.refreshGitHubToken(credentials.refreshToken, log, proxyOptions);
+    if (!githubTokens.ok) {
+      if (githubTokens.transient) return null;
+      return blockedTokenRefresh(credentials, githubTokens.failure);
+    }
+
+    const refreshedCopilot = await this.refreshCopilotToken(githubTokens.accessToken, log, proxyOptions);
+    if (refreshedCopilot.ok) {
+      return {
+        accessToken: githubTokens.accessToken,
+        refreshToken: githubTokens.refreshToken,
+        expiresIn: githubTokens.expiresIn,
+        copilotToken: refreshedCopilot.token,
+        copilotTokenExpiresAt: refreshedCopilot.expiresAt,
+      };
+    }
+
+    // OAuth refresh tokens rotate. Persist the new OAuth pair and explicitly
+    // clear the stale Copilot token; never return GitHub OAuth tokens as if the
+    // Copilot credential refresh had succeeded.
+    return blockedTokenRefresh(credentials, refreshedCopilot.failure, githubTokens);
   }
 
   needsRefresh(credentials) {

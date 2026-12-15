@@ -1,9 +1,11 @@
-import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { createErrorResult, createTokenRefreshBlockedResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
 import { HTTP_STATUS } from "../config/runtimeConfig.js";
 import { refreshWithRetry } from "../services/tokenRefresh.js";
 import { getExecutor } from "../executors/index.js";
 import { getImageAdapter } from "./imageProviders/index.js";
 import { urlToBase64 } from "./imageProviders/_base.js";
+import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
+import { connectionProxyOptions } from "../utils/connectionProxyOptions.js";
 
 function serializeRequestBody(requestBody) {
   if (typeof FormData !== "undefined" && requestBody instanceof FormData) return requestBody;
@@ -35,6 +37,7 @@ export async function handleImageGenerationCore({
   streamToClient = false,
   binaryOutput = false,
   onCredentialsRefreshed,
+  refreshGitHubCredentials,
   onRequestSuccess,
   onUsage,
 }) {
@@ -50,6 +53,10 @@ export async function handleImageGenerationCore({
       HTTP_STATUS.BAD_REQUEST,
       `Provider '${provider}' does not support image generation`
     );
+  }
+
+  if (credentials?._tokenRefreshBlocked) {
+    return createTokenRefreshBlockedResult(credentials._tokenRefreshBlocked);
   }
 
   // Executor-delegating adapters: skip manual URL/headers/body, use the proven executor flow
@@ -121,26 +128,24 @@ export async function handleImageGenerationCore({
     return createErrorResult(HTTP_STATUS.BAD_GATEWAY, errMsg);
   }
 
-  // Handle 401/403 — try token refresh (skipped for noAuth providers)
-  // 图片 provider 的传输由 adapter 负责，这里只借用 noAuth / refreshCredentials。
+  // Handle 401/403 — GitHub uses the shared persisted refresh transaction.
+  // Image provider transport remains adapter-owned for the actual retry.
   const executor = getExecutor(provider, { allowUnknown: true });
-  if (
-    !executor?.noAuth &&
-    !adapter.noAuth &&
-    (providerResponse.status === HTTP_STATUS.UNAUTHORIZED ||
-      providerResponse.status === HTTP_STATUS.FORBIDDEN)
-  ) {
-    const newCredentials = await refreshWithRetry(
-      () => executor.refreshCredentials(credentials, log),
-      3,
-      log
-    );
-
-    if (newCredentials?.accessToken || newCredentials?.apiKey) {
-      log?.info?.("TOKEN", `${provider.toUpperCase()} | refreshed for image generation`);
-      Object.assign(credentials, newCredentials);
-      if (onCredentialsRefreshed) await onCredentialsRefreshed(newCredentials);
-
+  if (!executor?.noAuth && !adapter.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
+    if (provider === "github") {
+      if (typeof refreshGitHubCredentials !== "function") {
+        return createErrorResult(HTTP_STATUS.SERVICE_UNAVAILABLE, "GitHub credential refresh transaction is unavailable");
+      }
+      let outcome = await refreshGitHubCredentials();
+      if (!outcome.attempted && !outcome.refreshed && !outcome.blocked) outcome = await refreshGitHubCredentials();
+      if (outcome.blocked) {
+        Object.assign(credentials, outcome.credentials || {});
+        return createTokenRefreshBlockedResult(outcome.failure || {});
+      }
+      if (!outcome.refreshed) {
+        return createErrorResult(HTTP_STATUS.SERVICE_UNAVAILABLE, "GitHub credential refresh did not produce reusable credentials");
+      }
+      Object.assign(credentials, outcome.credentials || {});
       try {
         const retryBody = await adapter.buildBody(model, body);
         const retryHeaders = adapter.buildHeaders(credentials, retryBody, model, body);
@@ -151,18 +156,64 @@ export async function handleImageGenerationCore({
           body: serializeRequestBody(retryBody),
         });
       } catch {
-        log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
+        log?.warn?.("TOKEN", "GITHUB | image retry after refresh failed");
       }
     } else {
-      log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
+      const newCredentials = await refreshWithRetry(
+        () => executor.refreshCredentials(credentials, log, connectionProxyOptions(credentials?.providerSpecificData)),
+        3,
+        log
+      );
+      if (newCredentials?.kind === "token_refresh_blocked" || newCredentials?.refreshComplete === false) {
+        const partialCredentials = newCredentials.credentials || {};
+        if (Object.keys(partialCredentials).length > 0) {
+          if (typeof onCredentialsRefreshed !== "function") {
+            return createTokenRefreshBlockedResult({
+              ...(newCredentials.failure || {}),
+              message: "Partially refreshed credentials could not be persisted",
+            });
+          }
+          try {
+            const persisted = await onCredentialsRefreshed({ ...partialCredentials, refreshComplete: false });
+            if (persisted === false) throw new Error("credential persistence returned false");
+          } catch (error) {
+            log?.warn?.("TOKEN", `IMAGE GENERATION | partial credential persistence failed: ${error.message}`);
+            return createTokenRefreshBlockedResult({
+              ...(newCredentials.failure || {}),
+              message: "Partially refreshed credentials could not be persisted",
+            });
+          }
+          Object.assign(credentials, partialCredentials);
+        }
+        return createTokenRefreshBlockedResult(newCredentials.failure || {});
+      }
+      if (newCredentials?.accessToken || newCredentials?.apiKey) {
+        log?.info?.("TOKEN", `${provider.toUpperCase()} | refreshed for image generation`);
+        Object.assign(credentials, newCredentials);
+        if (onCredentialsRefreshed) await onCredentialsRefreshed(newCredentials);
+        try {
+          const retryBody = await adapter.buildBody(model, body);
+          const retryHeaders = adapter.buildHeaders(credentials, retryBody, model, body);
+          const retryUrl = adapter.buildUrl(model, credentials);
+          providerResponse = await fetch(retryUrl, {
+            method: "POST",
+            headers: retryHeaders,
+            body: serializeRequestBody(retryBody),
+          });
+        } catch {
+          log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`);
+        }
+      } else {
+        log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed for image generation`);
+      }
     }
   }
 
   if (!providerResponse.ok) {
-    const { statusCode, message } = await parseUpstreamError(providerResponse);
+    const { statusCode, message, resetsAtMs } = await parseUpstreamError(providerResponse);
     const errMsg = formatProviderError(new Error(message), provider, model, statusCode);
     log?.debug?.("IMAGE", `Provider error: ${errMsg}`);
-    return createErrorResult(statusCode, errMsg);
+    return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));
   }
 
   // Parse provider response — adapter may override (codex SSE / async polling / binary)

@@ -21,12 +21,17 @@ import {
   getAllAccessTokens as _getAllAccessTokens,
   refreshKiroToken as _refreshKiroToken,
   refreshNousToken as _refreshNousToken,
-  getRefreshLeadMs as _getRefreshLeadMs
+  getRefreshLeadMs as _getRefreshLeadMs,
+  refreshWithRetry as _refreshWithRetry,
 } from "open-sse/services/tokenRefresh.js";
 import {
   refreshProviderCredentials as _refreshProviderCredentials,
   shouldRefreshCredentials as _shouldRefreshCredentials,
+  withCredentialRefreshLock,
 } from "open-sse/services/oauthCredentialManager.js";
+import { GithubExecutor } from "open-sse/executors/github.js";
+import { resolveConnectionProxyConfig } from "../../lib/network/connectionProxy.js";
+import { connectionProxyOptions } from "open-sse/utils/connectionProxyOptions.js";
 
 export const TOKEN_EXPIRY_BUFFER_MS = BUFFER_MS;
 
@@ -214,7 +219,215 @@ export async function updateProviderCredentials(connectionId, newCredentials) {
   }
 }
 
+/** Retry short-lived local DB failures after a rotating OAuth refresh. */
+export async function updateProviderCredentialsWithRetry(connectionId, newCredentials, attempts = 3) {
+  const maxAttempts = Math.max(1, Math.min(5, Number(attempts) || 3));
+  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    if (await updateProviderCredentials(connectionId, newCredentials)) return true;
+    if (attempt < maxAttempts) {
+      await new Promise((resolve) => setTimeout(resolve, 100 * attempt));
+    }
+  }
+  return false;
+}
+
+/** Persist a GitHub token rotation before any request is retried with it. */
+export async function persistGitHubCredentials(connectionId, newCredentials, existingProviderSpecificData = {}) {
+  const persistable = {
+    ...newCredentials,
+    existingProviderSpecificData,
+    ...(newCredentials.accessToken || newCredentials.refreshToken
+      ? { lastRefreshAt: newCredentials.lastRefreshAt || new Date().toISOString() }
+      : {}),
+  };
+  return updateProviderCredentialsWithRetry(connectionId, persistable);
+}
+
 // ─── Local-specific: proactive token refresh ─────────────────────────────────
+
+/**
+ * Shared, per-connection GitHub OAuth + Copilot refresh transaction.
+ * The lock covers latest-credential read, upstream exchanges, persistence, and
+ * normalized result delivery so proactive and request-time callers share one contract.
+ */
+export async function refreshGitHubCredentialsLocked(credentials, logger = log, { force = false } = {}) {
+  const outcome = await withCredentialRefreshLock("github", credentials, async () => {
+    let current = {
+      ...credentials,
+      providerSpecificData: credentials.providerSpecificData ? { ...credentials.providerSpecificData } : {},
+    };
+    const connectionId = current.connectionId || current.id;
+    if (!connectionId) {
+      return {
+        credentials: current,
+        attempted: false,
+        refreshed: false,
+        blocked: true,
+        persisted: false,
+        failure: { status: 503, rateLimited: false, headers: {}, resetsAtMs: null, message: "GitHub credentials have no connection ID; rotated tokens cannot be persisted" },
+      };
+    }
+    current.connectionId = connectionId;
+
+    // Re-read after acquiring the lock. A caller can hold a stale request snapshot
+    // even if another request completed a rotating refresh just before it entered.
+    const latest = await getProviderConnectionById(connectionId).catch(() => null);
+    let snapshotSuperseded = false;
+    if (latest) {
+      const latestRefreshMs = Date.parse(latest.lastRefreshAt || "");
+      const currentRefreshMs = Date.parse(current.lastRefreshAt || "");
+      const latestHasDifferentRefreshToken = Boolean(latest.refreshToken && latest.refreshToken !== current.refreshToken);
+      const latestHasNewerTimestamp = Number.isFinite(latestRefreshMs)
+        && (!Number.isFinite(currentRefreshMs) || latestRefreshMs > currentRefreshMs);
+      snapshotSuperseded = latestHasDifferentRefreshToken || latestHasNewerTimestamp;
+      if (snapshotSuperseded) {
+        current = {
+          ...current,
+          accessToken: latest.accessToken || current.accessToken,
+          refreshToken: latest.refreshToken || current.refreshToken,
+          expiresAt: latest.expiresAt || latest.tokenExpiresAt || current.expiresAt,
+          lastRefreshAt: latest.lastRefreshAt || current.lastRefreshAt,
+          providerSpecificData: { ...current.providerSpecificData, ...(latest.providerSpecificData || {}) },
+        };
+      }
+    }
+
+    // A 401 from a stale snapshot should retry with the already-rotated DB tokens,
+    // not consume the previous refresh token a second time.
+    if (force && snapshotSuperseded) {
+      return { credentials: current, attempted: false, refreshed: true, blocked: false, persisted: true, reusedLatest: true, failure: null };
+    }
+
+    const copilotToken = current.providerSpecificData?.copilotToken;
+    const rawCopilotExpiresAt = current.providerSpecificData?.copilotTokenExpiresAt;
+    const numericCopilotExpiry = Number(rawCopilotExpiresAt);
+    const copilotExpiresAt = rawCopilotExpiresAt == null
+      ? 0
+      : Number.isFinite(numericCopilotExpiry)
+        ? numericCopilotExpiry < 1e12 ? numericCopilotExpiry * 1000 : numericCopilotExpiry
+        : Date.parse(rawCopilotExpiresAt) || 0;
+    const remaining = copilotExpiresAt - Date.now();
+    const oauthNeedsRefresh = force || _shouldRefreshCredentials("github", current);
+    const copilotNeedsRefresh = !copilotToken || remaining < TOKEN_EXPIRY_BUFFER_MS;
+
+    if (!oauthNeedsRefresh && !copilotNeedsRefresh) {
+      return { credentials: current, attempted: false, refreshed: false, blocked: false, persisted: true, failure: null };
+    }
+
+    logger.info("TOKEN_REFRESH", "Refreshing GitHub OAuth/Copilot credentials", {
+      provider: "github",
+      force,
+      oauthNeedsRefresh,
+      copilotExpiresIn: copilotToken ? Math.round(remaining / 1000) : "missing",
+    });
+
+    const resolvedProxy = await resolveConnectionProxyConfig(current.providerSpecificData || {});
+    const hasConfiguredPool = Boolean(current.providerSpecificData?.proxyPoolId && current.providerSpecificData.proxyPoolId !== "__none__");
+    const hasConfiguredLegacyProxy = current.providerSpecificData?.connectionProxyEnabled === true
+      && Boolean(current.providerSpecificData?.connectionProxyUrl);
+    if (resolvedProxy.source === "error" && (hasConfiguredPool || hasConfiguredLegacyProxy)) {
+      return {
+        credentials: current,
+        attempted: true,
+        refreshed: false,
+        blocked: true,
+        persisted: true,
+        failure: { status: 503, rateLimited: false, headers: {}, resetsAtMs: null, message: "Unable to resolve the configured GitHub credential-refresh proxy" },
+      };
+    }
+
+    const executor = new GithubExecutor();
+    const refreshed = await _refreshWithRetry(
+      () => executor.refreshCredentials(current, logger, connectionProxyOptions(resolvedProxy)),
+      3,
+      logger,
+    );
+
+    if (refreshed?.kind === "token_refresh_blocked") {
+      const partial = refreshed.credentials || {};
+      const rotated = (partial.accessToken && partial.accessToken !== current.accessToken)
+        || (partial.refreshToken && partial.refreshToken !== current.refreshToken);
+      const lastRefreshAt = rotated ? new Date().toISOString() : undefined;
+      const persisted = await updateProviderCredentialsWithRetry(connectionId, {
+        ...partial,
+        ...(lastRefreshAt ? { lastRefreshAt } : {}),
+        existingProviderSpecificData: current.providerSpecificData,
+      });
+      const merged = {
+        ...current,
+        ...partial,
+        ...(lastRefreshAt ? { lastRefreshAt } : {}),
+        providerSpecificData: partial.providerSpecificData
+          ? { ...current.providerSpecificData, ...partial.providerSpecificData }
+          : current.providerSpecificData,
+      };
+      if (partial.accessToken && partial.accessToken !== current.accessToken) {
+        _refreshProjectId("github", connectionId, partial.accessToken);
+      }
+      const failure = persisted
+        ? refreshed.failure
+        : {
+            ...refreshed.failure,
+            status: 503,
+            rateLimited: false,
+            message: "GitHub OAuth/Copilot credentials rotated but could not be persisted after retries",
+          };
+      return { credentials: merged, attempted: true, refreshed: false, blocked: true, persisted, failure };
+    }
+
+    if (refreshed?.accessToken || refreshed?.copilotToken) {
+      const lastRefreshAt = new Date().toISOString();
+      const persisted = await updateProviderCredentialsWithRetry(connectionId, {
+        ...refreshed,
+        lastRefreshAt,
+        existingProviderSpecificData: current.providerSpecificData,
+      });
+      const merged = {
+        ...current,
+        ...refreshed,
+        lastRefreshAt,
+        expiresAt: refreshed.expiresIn ? toExpiresAt(refreshed.expiresIn) : current.expiresAt,
+        providerSpecificData: {
+          ...current.providerSpecificData,
+          copilotToken: refreshed.copilotToken ?? current.providerSpecificData?.copilotToken ?? null,
+          copilotTokenExpiresAt: refreshed.copilotTokenExpiresAt ?? current.providerSpecificData?.copilotTokenExpiresAt ?? null,
+        },
+      };
+      if (!persisted) {
+        return {
+          credentials: merged,
+          attempted: true,
+          refreshed: false,
+          blocked: true,
+          persisted: false,
+          failure: { status: 503, rateLimited: false, headers: {}, resetsAtMs: null, message: "Refreshed GitHub credentials could not be persisted after retries" },
+        };
+      }
+      _refreshProjectId("github", connectionId, merged.accessToken);
+      return { credentials: merged, attempted: true, refreshed: true, blocked: false, persisted: true, failure: null };
+    }
+
+    return {
+      credentials: current,
+      attempted: true,
+      refreshed: false,
+      blocked: true,
+      persisted: true,
+      failure: { status: 503, rateLimited: false, headers: {}, resetsAtMs: null, message: "GitHub OAuth/Copilot credential refresh did not complete" },
+    };
+  });
+
+  return {
+    ...outcome,
+    credentials: outcome.credentials ? {
+      ...outcome.credentials,
+      providerSpecificData: outcome.credentials.providerSpecificData
+        ? { ...outcome.credentials.providerSpecificData }
+        : outcome.credentials.providerSpecificData,
+    } : outcome.credentials,
+    failure: outcome.failure ? { ...outcome.failure, headers: { ...(outcome.failure.headers || {}) } } : null,
+  };
+}
 
 /**
  * Check whether the provider token (and, for GitHub, the Copilot token) is
@@ -230,6 +443,14 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
   let creds = { ...credentials };
   if (!creds.connectionId && creds.id) {
     creds.connectionId = creds.id;
+  }
+
+  const force = options?.force === true;
+  if (provider === "github") {
+    const outcome = await refreshGitHubCredentialsLocked(creds, log, { force });
+    const updated = { ...outcome.credentials };
+    if (outcome.blocked) updated._tokenRefreshBlocked = outcome.failure;
+    return updated;
   }
 
   // Adopt latest DB tokens: OpenAI rotates the refresh token on every refresh, and
@@ -251,10 +472,8 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
     }
   }
 
-  const force = options?.force === true;
-
   // ── 1. Regular access-token expiry ────────────────────────────────────────
-  if (force || _shouldRefreshCredentials(provider, creds)) {
+  if (provider !== "github" && (force || _shouldRefreshCredentials(provider, creds))) {
     const expiresAt = creds.expiresAt ? new Date(creds.expiresAt).getTime() : null;
     const remaining = expiresAt ? expiresAt - Date.now() : null;
     const refreshLead = _getRefreshLeadMs(provider);
@@ -292,38 +511,7 @@ export async function checkAndRefreshToken(provider, credentials, options = {}) 
     }
   }
 
-  // ── 2. GitHub Copilot token expiry ────────────────────────────────────────
-  if (provider === "github") {
-    const copilotToken = creds.providerSpecificData?.copilotToken;
-    const copilotExpiresAt = creds.providerSpecificData?.copilotTokenExpiresAt
-      ? creds.providerSpecificData.copilotTokenExpiresAt * 1000
-      : 0;
-    const now              = Date.now();
-    const remaining        = copilotExpiresAt - now;
 
-    if (!copilotToken || remaining < TOKEN_EXPIRY_BUFFER_MS) {
-      log.info("TOKEN_REFRESH", "Copilot token expiring soon or missing, refreshing proactively", {
-        provider,
-        expiresIn: copilotToken ? Math.round(remaining / 1000) : "missing",
-      });
-
-      const copilotTokenResult = await refreshCopilotToken(creds.accessToken);
-      if (copilotTokenResult) {
-        const updatedSpecific = {
-          ...creds.providerSpecificData,
-          copilotToken:          copilotTokenResult.token,
-          copilotTokenExpiresAt: copilotTokenResult.expiresAt,
-        };
-
-        await updateProviderCredentials(creds.connectionId, {
-          providerSpecificData: updatedSpecific,
-        });
-
-        creds.providerSpecificData = updatedSpecific;
-        creds.copilotToken = copilotTokenResult.token;
-      }
-    }
-  }
 
   return creds;
 }

@@ -11,6 +11,7 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 import { handleImageGenerationCore } from "../../open-sse/handlers/imageGenerationCore.js";
+import { getExecutor } from "../../open-sse/executors/index.js";
 import { CODEX_CLI_VERSION } from "../../open-sse/config/appConstants.js";
 
 const originalFetch = global.fetch;
@@ -23,6 +24,71 @@ describe("handleImageGenerationCore", () => {
   afterEach(() => {
     global.fetch = originalFetch;
     vi.useRealTimers();
+  });
+
+  it("preserves upstream rate-limit reset metadata for image requests", async () => {
+    const resetAt = Math.ceil((Date.now() + 120_000) / 1000);
+    global.fetch.mockResolvedValueOnce(new Response(
+      JSON.stringify({ error: { message: "rate limited" } }),
+      { status: 429, headers: { "retry-after": "60", "x-ratelimit-reset": String(resetAt) } },
+    ));
+
+    const result = await handleImageGenerationCore({
+      body: { prompt: "A test image" },
+      modelInfo: { provider: "openai", model: "dall-e-3" },
+      credentials: { apiKey: "test-key" },
+      log: null,
+    });
+
+    expect(result.status).toBe(429);
+    expect(result.resetsAtMs).toBe(resetAt * 1000);
+    expect(result.response.headers.get("retry-after")).toBe("60");
+    expect(result.response.headers.get("x-ratelimit-reset")).toBe(String(resetAt));
+  });
+
+  it("does not retry an image request after an executor reports an incomplete token refresh", async () => {
+    const executor = getExecutor("openai", { allowUnknown: true });
+    const partialCredentials = {
+      accessToken: "rotated-access",
+      refreshToken: "rotated-refresh",
+      copilotToken: null,
+      providerSpecificData: { copilotToken: null },
+    };
+    const refreshSpy = vi.spyOn(executor, "refreshCredentials").mockResolvedValueOnce({
+      kind: "token_refresh_blocked",
+      refreshComplete: false,
+      credentials: partialCredentials,
+      failure: {
+        status: 429,
+        rateLimited: true,
+        resetsAtMs: Date.now() + 60_000,
+        headers: { "retry-after": "60" },
+        message: "token refresh rate-limited",
+      },
+    });
+    global.fetch.mockResolvedValueOnce(new Response(
+      JSON.stringify({ error: { message: "unauthorized" } }),
+      { status: 401, headers: { "content-type": "application/json" } },
+    ));
+    const persist = vi.fn();
+
+    try {
+      const result = await handleImageGenerationCore({
+        body: { prompt: "A test image" },
+        modelInfo: { provider: "openai", model: "dall-e-3" },
+        credentials: { apiKey: "test-key", accessToken: "old-access", refreshToken: "old-refresh" },
+        onCredentialsRefreshed: persist,
+        log: null,
+      });
+
+      expect(result.status).toBe(503);
+      expect(result.response.headers.get("retry-after")).toBe("60");
+      expect(global.fetch).toHaveBeenCalledTimes(1);
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(persist).toHaveBeenCalledWith({ ...partialCredentials, refreshComplete: false });
+    } finally {
+      refreshSpy.mockRestore();
+    }
   });
 
   it("validates required prompt field", async () => {

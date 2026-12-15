@@ -23,7 +23,7 @@ import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
 import { detectFormatByEndpoint } from "open-sse/translator/formats.js";
 import { resolveSessionIdentity } from "open-sse/utils/sessionManager.js";
 import * as log from "../utils/logger.js";
-import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { updateProviderCredentials, persistGitHubCredentials, refreshGitHubCredentialsLocked, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { getProjectIdForConnection } from "open-sse/services/projectId.js";
 import { stripModelContextMarker } from "open-sse/utils/modelMarkers.js";
 import { getKeyAccessContext, enforceKeyAccess, filterAdapterModels } from "../services/keyAccess.js";
@@ -320,6 +320,7 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       body: { ...body, model: `${provider}/${model}` },
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
+      refreshGitHubCredentials: provider === "github" ? () => refreshGitHubCredentialsLocked(credentials, log, { force: true }) : undefined,
       log,
       clientRawRequest,
       connectionId: credentials.connectionId,
@@ -349,11 +350,18 @@ async function handleSingleModelChat(body, modelStr, clientRawRequest = null, re
       // Detect source format by endpoint + body
       sourceFormatOverride: request?.url ? detectFormatByEndpoint(new URL(request.url).pathname, body) : null,
       onCredentialsRefreshed: async (newCreds) => {
-        await updateProviderCredentials(credentials.connectionId, {
-          ...newCreds,
+        const { refreshComplete = true, ...persistableCredentials } = newCreds;
+        if (provider === "github") {
+          const persisted = await persistGitHubCredentials(credentials.connectionId, persistableCredentials, credentials.providerSpecificData);
+          if (!persisted) throw new Error("Failed to persist GitHub credentials after retries");
+          return true;
+        }
+        const persisted = await updateProviderCredentials(credentials.connectionId, {
+          ...persistableCredentials,
           existingProviderSpecificData: credentials.providerSpecificData,
-          testStatus: "active"
+          ...(refreshComplete ? { testStatus: "active" } : {})
         });
+        if (!persisted) throw new Error("Failed to persist refreshed provider credentials");
       },
       onRequestSuccess: async () => {
         await clearAccountError(credentials.connectionId, credentials, model);

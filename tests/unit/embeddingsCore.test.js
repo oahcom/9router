@@ -13,16 +13,17 @@ import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
 // ─── Mock the executors/index.js to avoid transitive uuid dependency ─────────
 // kiro.js (imported by executors/index.js) requires 'uuid' which isn't
 // installed in the test environment. We mock the whole executor layer.
+const { refreshCredentialsMock } = vi.hoisted(() => ({ refreshCredentialsMock: vi.fn() }));
 vi.mock("../../open-sse/executors/index.js", () => ({
   getExecutor: vi.fn(() => ({
-    refreshCredentials: vi.fn().mockResolvedValue(null),
+    refreshCredentials: refreshCredentialsMock,
   })),
   hasSpecializedExecutor: vi.fn(() => false),
 }));
 
 // Also mock tokenRefresh to avoid side effects
 vi.mock("../../open-sse/services/tokenRefresh.js", () => ({
-  refreshWithRetry: vi.fn().mockResolvedValue(null),
+  refreshWithRetry: vi.fn(async (refreshFn) => refreshFn()),
 }));
 
 // Mock proxyFetch to avoid proxy-agent imports in test env
@@ -752,5 +753,91 @@ describe("handleEmbeddingsCore — token refresh on 401/403", () => {
     // Should return an error result, not throw
     expect(result).toHaveProperty("success");
     expect(result.success).toBe(false);
+  });
+});
+
+
+describe("GitHub embeddings partial token refresh", () => {
+  beforeEach(() => {
+    refreshCredentialsMock.mockReset();
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("does not replay after Copilot token refresh is rate-limited and preserves Retry-After", async () => {
+    const partialCredentials = {
+      accessToken: "github-access-new",
+      refreshToken: "github-refresh-new",
+      copilotToken: null,
+      copilotTokenExpiresAt: null,
+      providerSpecificData: { copilotToken: null, copilotTokenExpiresAt: null },
+    };
+    const refreshGitHubCredentials = vi.fn(async () => ({
+      attempted: true,
+      refreshed: false,
+      blocked: true,
+      credentials: partialCredentials,
+      failure: {
+        status: 429,
+        rateLimited: true,
+        resetsAtMs: Date.now() + 90_000,
+        message: "GitHub Copilot token refresh rate-limited",
+        headers: { "retry-after": "90", "x-ratelimit-remaining": "0" },
+      },
+    }));
+    vi.mocked(fetch).mockResolvedValueOnce(makeProviderErrorResponse(401, "unauthorized"));
+    const credentials = {
+      connectionId: "github-connection-1",
+      accessToken: "github-access-old",
+      refreshToken: "github-refresh-old",
+      copilotToken: "copilot-token-old",
+      providerSpecificData: { copilotToken: "copilot-token-old" },
+    };
+
+    const result = await handleEmbeddingsCore(makeOptions({
+      modelInfo: { provider: "github", model: "text-embedding-3-small" },
+      credentials,
+      refreshGitHubCredentials,
+    }));
+
+    expect(result.status).toBe(503);
+    expect(result.response.headers.get("retry-after")).toBe("90");
+    expect(result.response.headers.get("x-transport-failure")).toBe("token-refresh-rate-limited");
+    expect(refreshGitHubCredentials).toHaveBeenCalledTimes(1);
+    expect(refreshCredentialsMock).not.toHaveBeenCalled();
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(credentials).toMatchObject(partialCredentials);
+  });
+});
+
+describe("proactive GitHub token-refresh block", () => {
+  beforeEach(() => {
+    vi.stubGlobal("fetch", vi.fn());
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("returns retryable 503 before sending an embeddings request", async () => {
+    const result = await handleEmbeddingsCore(makeOptions({
+      modelInfo: { provider: "github", model: "text-embedding-3-small" },
+      credentials: {
+        connectionId: "github-connection-1",
+        _tokenRefreshBlocked: {
+          status: 429,
+          rateLimited: true,
+          resetsAtMs: Date.now() + 90_000,
+          headers: { "retry-after": "90", "x-ratelimit-remaining": "0" },
+          message: "GitHub Copilot token refresh rate-limited",
+        },
+      },
+    }));
+
+    expect(result.status).toBe(503);
+    expect(result.response.headers.get("retry-after")).toBe("90");
+    expect(result.response.headers.get("x-transport-failure")).toBe("token-refresh-rate-limited");
+    expect(fetch).not.toHaveBeenCalled();
   });
 });

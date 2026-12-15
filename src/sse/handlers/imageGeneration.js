@@ -11,8 +11,9 @@ import { getKeyAccessContext, enforceKeyAccess } from "../services/keyAccess.js"
 import { handleImageGenerationCore } from "open-sse/handlers/imageGenerationCore.js";
 import { getImageAdapter } from "open-sse/handlers/imageProviders/index.js";
 import { errorResponse, unavailableResponse } from "open-sse/utils/error.js";
+import { upstreamResponseHeaders } from "open-sse/utils/upstreamHeaders.js";
 import { HTTP_STATUS } from "open-sse/config/runtimeConfig.js";
-import { updateProviderCredentials, checkAndRefreshToken } from "../services/tokenRefresh.js";
+import { updateProviderCredentials, persistGitHubCredentials, refreshGitHubCredentialsLocked, checkAndRefreshToken } from "../services/tokenRefresh.js";
 import { handleComboChat } from "open-sse/services/combo.js";
 import * as log from "../utils/logger.js";
 import { saveRequestUsage } from "@/lib/usageDb.js";
@@ -116,6 +117,7 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
   const excludeConnectionIds = new Set();
   let lastError = null;
   let lastStatus = null;
+  let lastHeaders = null;
 
   while (true) {
     const credentials = await getProviderCredentials(provider, excludeConnectionIds, model, { preferredConnectionId });
@@ -124,12 +126,12 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
       if (credentials?.allRateLimited) {
         const errorMsg = lastError || credentials.lastError || "Unavailable";
         const status = lastStatus || Number(credentials.lastErrorCode) || HTTP_STATUS.SERVICE_UNAVAILABLE;
-        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman);
+        return unavailableResponse(status, `[${provider}/${model}] ${errorMsg}`, credentials.retryAfter, credentials.retryAfterHuman, lastHeaders);
       }
       if (excludeConnectionIds.size === 0) {
         return errorResponse(HTTP_STATUS.BAD_REQUEST, `No credentials for provider: ${provider}`);
       }
-      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable");
+      return errorResponse(lastStatus || HTTP_STATUS.SERVICE_UNAVAILABLE, lastError || "All accounts unavailable", lastHeaders);
     }
 
     const refreshedCredentials = await checkAndRefreshToken(provider, credentials);
@@ -149,15 +151,25 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
       body,
       modelInfo: { provider, model },
       credentials: refreshedCredentials,
+      refreshGitHubCredentials: provider === "github" ? () => refreshGitHubCredentialsLocked(credentials, log, { force: true }) : undefined,
       streamToClient: wantsStream,
       binaryOutput,
       onCredentialsRefreshed: async (newCreds) => {
-        await updateProviderCredentials(credentials.connectionId, {
-          accessToken: newCreds.accessToken,
-          refreshToken: newCreds.refreshToken,
-          providerSpecificData: newCreds.providerSpecificData,
-          testStatus: "active"
+        const { refreshComplete = true, ...persistableCredentials } = newCreds;
+        if (provider === "github") {
+          const persisted = await persistGitHubCredentials(credentials.connectionId, persistableCredentials, credentials.providerSpecificData);
+          if (!persisted) throw new Error("Failed to persist GitHub credentials after retries");
+          return true;
+        }
+        const persisted = await updateProviderCredentials(credentials.connectionId, {
+          accessToken: persistableCredentials.accessToken,
+          refreshToken: persistableCredentials.refreshToken,
+          expiresIn: persistableCredentials.expiresIn,
+          providerSpecificData: persistableCredentials.providerSpecificData,
+          existingProviderSpecificData: credentials.providerSpecificData,
+          ...(refreshComplete ? { testStatus: "active" } : {})
         });
+        if (!persisted) throw new Error("Failed to persist refreshed provider credentials");
       },
       onUsage: (usage) => {
         recordImageRequestUsage({
@@ -181,12 +193,13 @@ async function handleSingleModelImage(body, modelStr, { wantsStream, binaryOutpu
 
     if (result.success) return result.response;
 
-    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model);
+    const { shouldFallback } = await markAccountUnavailable(credentials.connectionId, result.status, result.error, provider, model, result.resetsAtMs);
 
     if (shouldFallback) {
       excludeConnectionIds.add(credentials.connectionId);
       lastError = result.error;
       lastStatus = result.status;
+      lastHeaders = upstreamResponseHeaders(result.response?.headers);
       continue;
     }
 

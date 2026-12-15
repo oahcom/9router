@@ -58,6 +58,35 @@ describe("GitHub monthly usage exhaustion", () => {
     }
   });
 
+  it("preserves the exact GitHub rate-limit reset instead of applying the generic cooldown cap", async () => {
+    vi.useFakeTimers();
+    const now = new Date("2026-08-04T19:30:00.000Z");
+    vi.setSystemTime(now);
+    const resetAtMs = now.getTime() + 2 * 60 * 60 * 1000;
+
+    try {
+      await markAccountUnavailable(
+        "github-a",
+        503,
+        "GitHub Copilot token refresh rate-limited",
+        "github",
+        "claude-fable-5",
+        resetAtMs,
+      );
+
+      expect(dbMocks.updateProviderConnection).toHaveBeenCalledWith(
+        "github-a",
+        expect.objectContaining({
+          "modelLock_claude-fable-5": "2026-08-04T21:30:00.000Z",
+          testStatus: "unavailable",
+          errorCode: 503,
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps unrelated GitHub 402 errors model-scoped", async () => {
     vi.useFakeTimers();
     vi.setSystemTime(new Date("2026-08-04T19:30:00.000Z"));

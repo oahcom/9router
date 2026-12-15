@@ -10,9 +10,10 @@ import { createRequestLogger } from "../utils/requestLogger.js";
 import { runWithReqId } from "../utils/requestContext.js";
 import { getModelTargetFormat, getModelSupportedFormats, getModelStrip, getModelUpstreamId, getModelType, PROVIDER_ID_TO_ALIAS } from "../config/providerModels.js";
 import { PROVIDERS } from "../config/providers.js";
-import { createErrorResult, parseUpstreamError, formatProviderError } from "../utils/error.js";
+import { createErrorResult, createTokenRefreshBlockedResult, parseUpstreamError, formatProviderError, parseRateLimitHeaders } from "../utils/error.js";
 import { rotateEgress, asipRotationEnabled } from "../utils/asipRotate.js";
 import { upstreamResponseHeaders } from "../utils/upstreamHeaders.js";
+import { connectionProxyOptions } from "../utils/connectionProxyOptions.js";
 import { HTTP_STATUS, TOKEN_SAVER_HEADER } from "../config/runtimeConfig.js";
 import { handleBypassRequest } from "../utils/bypassHandler.js";
 import { trackPendingRequest, appendRequestLog, saveRequestDetail } from "@/lib/usageDb.js";
@@ -90,7 +91,7 @@ export function stripContinuityFields(body) {
   return body;
 }
 
-export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
+export async function handleChatCore({ body, modelInfo, credentials, log, onCredentialsRefreshed, refreshGitHubCredentials, onRequestSuccess, onDisconnect, clientRawRequest, connectionId, userAgent, apiKey, ccFilterNaming, rtkEnabled, headroomEnabled, headroomUrl, headroomCompressUserMessages, headroomTimeoutMs, cavemanEnabled, cavemanLevel, ponytailEnabled, ponytailLevel, customPromptEnabled, customPrompt, pxpipeEnabled, pxpipeMinChars, pxpipeTimeoutMs, pxpipeTransform, onPxpipeEvent, sourceFormatOverride, providerThinking, providerOverrides }) {
   const { provider, model } = modelInfo;
   const requestStartTime = Date.now();
   const reqId = newRequestId(requestStartTime);
@@ -109,6 +110,10 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Check for bypass patterns (warmup, skip, cc naming)
   const bypassResponse = handleBypassRequest(body, model, userAgent, ccFilterNaming);
   if (bypassResponse) return bypassResponse;
+
+  if (credentials?._tokenRefreshBlocked) {
+    return createTokenRefreshBlockedResult(credentials._tokenRefreshBlocked);
+  }
 
   const alias = PROVIDER_ID_TO_ALIAS[provider] || provider;
   const modelTargetFormat = getModelTargetFormat(alias, model);
@@ -385,16 +390,8 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     log, provider, model, reqTag
   });
 
-  const proxyOptions = {
-    connectionProxyEnabled: credentials?.providerSpecificData?.connectionProxyEnabled === true,
-    connectionProxyUrl: credentials?.providerSpecificData?.connectionProxyUrl || "",
-    connectionNoProxy: credentials?.providerSpecificData?.connectionNoProxy || "",
-    vercelRelayUrl: credentials?.providerSpecificData?.vercelRelayUrl || "",
-    // Strict pools must never silently fall back to a direct connection —
-    // honored on the Cursor AgentService h2 path and in proxyFetch (#4333).
-    proxyPoolId: credentials?.providerSpecificData?.connectionProxyPoolId || null,
-    strictProxy: credentials?.providerSpecificData?.strictProxy === true,
-  };
+  // Token refreshes and provider requests must use the same account-bound egress.
+  const proxyOptions = connectionProxyOptions(credentials?.providerSpecificData);
 
   if (proxyOptions.vercelRelayUrl) {
     const connectionName = credentials?.connectionName || credentials?.connectionId || "unknown";
@@ -424,6 +421,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
 
   // Execute request
   let providerResponse, providerUrl, providerHeaders, finalBody;
+  let tokenRefreshBlocked = false;
   // Most executors return their registry format. Cursor AgentService is an
   // exception: it is decoded by the executor into OpenAI-compatible output.
   let providerResponseFormat = targetFormat;
@@ -482,24 +480,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
   // Handle 401/403 - try token refresh (skip for noAuth providers)
   if (!executor.noAuth && (providerResponse.status === HTTP_STATUS.UNAUTHORIZED || providerResponse.status === HTTP_STATUS.FORBIDDEN)) {
     try {
-      // Mutate credentials after each successful refresh: rotating refresh_token
-      // providers (xAI/grok-cli) issue a new RT on every refresh; without this,
-      // refreshWithRetry's 2nd/3rd attempt reuses the already-consumed RT →
-      // invalid_grant → auth_failed retryable=false.
-      const newCredentials = await refreshWithRetry(async () => {
-        const result = await executor.refreshCredentials(credentials, log);
-        if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
-          if (result.accessToken) credentials.accessToken = result.accessToken;
-          credentials.refreshToken = result.refreshToken;
-        }
-        return result;
-      }, 3, log);
-      if (newCredentials?.accessToken || newCredentials?.copilotToken) {
-        if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
-        Object.assign(credentials, newCredentials);
-        if (onCredentialsRefreshed) {
-          try { await onCredentialsRefreshed(newCredentials); } catch (e) { log?.warn?.("TOKEN", `onCredentialsRefreshed failed: ${e.message}`); }
-        }
+      const retryProviderRequest = async () => {
         try {
           const retryResult = await runWithReqId(reqId, () => executor.execute({
             model,
@@ -520,8 +501,73 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
             providerResponseFormat = retryResult.responseFormat || targetFormat;
           }
         } catch { log?.warn?.("TOKEN", `${provider.toUpperCase()} | retry after refresh failed`); }
+      };
+
+      if (provider === "github") {
+        if (typeof refreshGitHubCredentials !== "function") {
+          tokenRefreshBlocked = true;
+          providerResponse = new Response(JSON.stringify({ error: { message: "GitHub credential refresh transaction is unavailable" } }), {
+            status: HTTP_STATUS.SERVICE_UNAVAILABLE,
+          });
+        } else {
+          let outcome = await refreshGitHubCredentials();
+          // A proactive caller may have acquired the shared lock first and decided
+          // no refresh was due. A request-time 401 must re-enter with force=true.
+          if (!outcome.attempted && !outcome.refreshed && !outcome.blocked) {
+            outcome = await refreshGitHubCredentials();
+          }
+          if (outcome.blocked) {
+            tokenRefreshBlocked = true;
+            Object.assign(credentials, outcome.credentials || {});
+            const failure = outcome.failure || {};
+            const status = failure.rateLimited
+              ? HTTP_STATUS.RATE_LIMITED
+              : failure.status || HTTP_STATUS.SERVICE_UNAVAILABLE;
+            const headers = { ...(failure.headers || {}) };
+            if (failure.resetsAtMs && !headers["retry-after"]) {
+              headers["retry-after"] = String(Math.max(1, Math.ceil((failure.resetsAtMs - Date.now()) / 1000)));
+            }
+            providerResponse = new Response(JSON.stringify({ error: { message: failure.message || "GitHub credential refresh did not complete" } }), {
+              status,
+              headers,
+            });
+            log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh blocked (${status})`);
+          } else if (outcome.refreshed) {
+            Object.assign(credentials, outcome.credentials || {});
+            if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
+            await retryProviderRequest();
+          } else {
+            tokenRefreshBlocked = true;
+            providerResponse = new Response(JSON.stringify({ error: { message: "GitHub credential refresh did not produce reusable credentials" } }), {
+              status: HTTP_STATUS.SERVICE_UNAVAILABLE,
+            });
+          }
+        }
       } else {
-        log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
+        // Mutate credentials after each successful refresh: rotating refresh_token
+        // providers (xAI/grok-cli) issue a new RT on every refresh; without this,
+        // refreshWithRetry's 2nd/3rd attempt reuses the already-consumed RT →
+        // invalid_grant → auth_failed retryable=false.
+        const newCredentials = await refreshWithRetry(async () => {
+          const result = await executor.refreshCredentials(credentials, log, proxyOptions);
+          if (result?.refreshToken && result.refreshToken !== credentials.refreshToken) {
+            if (result.accessToken) credentials.accessToken = result.accessToken;
+            credentials.refreshToken = result.refreshToken;
+          }
+          return result;
+        }, 3, log);
+
+        if (newCredentials?.accessToken || newCredentials?.apiKey || newCredentials?.copilotToken) {
+          if (log?.line) log.line(reqTag, "🔑", `TOKEN REFRESHED · ${provider}/${model}`);
+          Object.assign(credentials, newCredentials);
+          if (onCredentialsRefreshed) {
+            try { await onCredentialsRefreshed(newCredentials); }
+            catch (error) { log?.warn?.("TOKEN", `credential persistence warning: ${error.message}`); }
+          }
+          await retryProviderRequest();
+        } else {
+          log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh failed`);
+        }
       }
     } catch (e) {
       log?.warn?.("TOKEN", `${provider.toUpperCase()} | refresh threw: ${e.message}`);
@@ -541,7 +587,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     // 出去的请求才记账。直连 / 外部代理 / 他人机器的闸口上的 429 是上游账号级
     // 限流，与本机出口无关 —— 漏给 /rotate 只会落到 daemon 的 legacy 主出口
     // 路径，把无辜的主出口 IP 标脏 12h 并切走，殃及同出口的其他流量。
-    if (statusCode === 429 && asipRotationEnabled()) {
+    if (statusCode === 429 && asipRotationEnabled() && !tokenRefreshBlocked) {
       // vercel relay 出站优先于 connectionProxy（proxyFetch 里 relay 分支在前），
       // 这种请求没碰本机闸口，记账只会误伤。
       const gateProxyUrl = proxyOptions?.vercelRelayUrl
@@ -551,8 +597,7 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
         log?.debug?.("EGRESS", `429 on ${providerUrl}: egress ${gateProxyUrl || "direct"} is not a local asip gate, skip rotate accounting (req=${reqId})`);
       } else {
         try {
-          const raHeader = providerResponse.headers?.get?.("retry-after") || "";
-          const retryAfterMs = raHeader ? (parseFloat(raHeader) || 0) * 1000 : 0;
+          const retryAfterMs = parseRateLimitHeaders(providerResponse.headers).retryAfterMs ?? 0;
           await rotateEgress("rate429", {
             requestStartedAt: requestStartTime,
             proxyUrl: gateProxyUrl,
@@ -581,19 +626,26 @@ export async function handleChatCore({ body, modelInfo, credentials, log, onCred
     // 零 429 红线（哨兵口径，2026-11-16）：终场 429 不出客户端出口。换线环已在
     // executor 内打光（或无闸可换），这里合成可重试 503 + 透传 Retry-After；真实
     // 429 留在 TX-ATTEMPT / A1 记账供审计。日志同步 503 口径（哨兵查 ERROR 429）。
-    const synthFromRateLimit = statusCode === 429 && asipRotationEnabled();
+    // A token-refresh 429 is not an egress failure: never rotate the local
+    // gateway for it, but preserve the global no-client-429 contract.
+    const synthFromRateLimit = statusCode === 429 && (tokenRefreshBlocked || asipRotationEnabled());
     const clientStatus = synthFromRateLimit ? 503 : statusCode;
     if (log?.errorLine) {
       const urlStr = providerUrl ? `\n    URL: ${providerUrl}` : "";
-      const synthNote = synthFromRateLimit ? " · synthesized from upstream rate-limit" : "";
+      const synthNote = synthFromRateLimit
+        ? (tokenRefreshBlocked ? " · synthesized from token-refresh rate-limit" : " · synthesized from upstream rate-limit")
+        : "";
       log.errorLine(reqTag, "✗", `ERROR ${clientStatus} · ${provider}/${model} · ${Date.now() - requestStartTime}ms · req=${reqId}${synthNote}${urlStr}\n    ${errMsg}`);
     }
     reqLogger.logError(new Error(message), finalBody || translatedBody);
     if (synthFromRateLimit) {
-      return createErrorResult(503, `${errMsg}\n    [synthesized: upstream rate-limited after gateway rotation; retryable as 503]`, resetsAtMs, {
+      const retryMessage = tokenRefreshBlocked
+        ? "[synthesized: GitHub token refresh rate-limited; retryable as 503]"
+        : "[synthesized: upstream rate-limited after gateway rotation; retryable as 503]";
+      return createErrorResult(503, `${errMsg}\n    ${retryMessage}`, resetsAtMs, {
         ...upstreamResponseHeaders(providerResponse.headers),
         "x-transport-error-type": "synthetic",
-        "x-transport-failure": "upstream-rate-limited",
+        "x-transport-failure": tokenRefreshBlocked ? "token-refresh-rate-limited" : "upstream-rate-limited",
       });
     }
     return createErrorResult(statusCode, errMsg, resetsAtMs, upstreamResponseHeaders(providerResponse.headers));

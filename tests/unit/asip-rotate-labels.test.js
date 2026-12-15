@@ -384,6 +384,42 @@ describe("no healthy slot -> 9router restarts itself", () => {
     clearAsipProxyCooling("http://127.0.0.1:7890");
   });
 
+  it("normalizes boot-grace no_healthy_slot payload with retained switched_at to deterministic no-switch", async () => {
+    // Matches daemon.py::_slot_redirect_payload during boot grace:
+    // line_unknown=true, reason="no_healthy_slot", restart_required=false,
+    // no switch_to_*, and a recent retained switched_at from the prior slot.
+    const retainedSwitchedAtSec = Date.now() / 1000;
+    await listen(reply({
+      ok: false,
+      switched: false,
+      reason: "no_healthy_slot",
+      line_unknown: true,
+      switched_at: retainedSwitchedAtSec,
+      restart_required: false,
+      switch_to: null,
+      switch_to_url: null,
+      switch_to_tag: null,
+      switch_to_egress: null,
+      switch_to_node: null,
+      active_tag: null,
+      active_egress: null,
+      avoid_port_until: 0,
+    }));
+    const result = await rotateEgress("rate429", {
+      proxyUrl: "http://127.0.0.1:7890",
+    });
+    expect(result.switched).toBe(false);
+    expect(result.switchedAt).toBe(0);
+    expect(result.reason).toBe("no_healthy_slot");
+    expect(result.lineUnknown).toBe(true);
+    expect(result.restartRequired).toBe(false);
+    expect(result.switchToUrl).toBe(null);
+    expect(result.switchToNode).toBe(null);
+    expect(result.switchToEgress).toBe(null);
+    expect(result.lineChanged).toBe(false);
+    clearAsipProxyCooling("http://127.0.0.1:7890");
+  });
+
   it("does not restart when asip actually offered a standby port", async () => {
     // 矛盾回包（两个信号同时给）以可用端口为准：有落点就不必重启。
     await listen(reply({

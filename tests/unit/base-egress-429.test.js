@@ -191,4 +191,24 @@ describe("compatible executor 429 egress rotation", () => {
     expect(result.response.status).toBe(429);
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
+
+  it("does not retry when asip returns no_healthy_slot with lineUnknown and retained switchedAt", async () => {
+    const executor = makeExecutor();
+    rotateMock.mockResolvedValue({
+      switched: false,
+      switchedAt: Date.now(),
+      reason: "no_healthy_slot",
+      lineUnknown: true,
+      restartRequired: false,
+      switchToUrl: null,
+      switchToEgress: null,
+      activeEgress: null,
+    });
+    fetchMock.mockResolvedValueOnce(rateLimited()).mockResolvedValueOnce(okResponse());
+
+    const result = await run(executor, { proxyOptions: localProxy("7896") });
+
+    expect(result.response.status).toBe(429);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
 });

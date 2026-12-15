@@ -2016,6 +2016,7 @@ export class OpenCodeExecutor extends BaseExecutor {
             const fbUrl = fbNext?.switchToUrl || null;
             const fbEgress = fbNode ? null : (fbNext?.switchToEgress || fbNext?.activeEgress || null);
             const fbUsable = fbNext && !fbNext.restartRequired
+              && fbNext.reason !== "no_healthy_slot"
               && (fbNode || fbUrl || fbEgress);
             // 兜底目标必须真正没试过：换闸（URL 不同）不算——六线共用 /64，
             // 同一出口 IP 换闸重打必然是同一个 429（in-place guard 同口径）。

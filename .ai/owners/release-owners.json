@@ -1,0 +1,118 @@
+{
+  "schema_version": 3,
+  "repo": "oahcom/9router",
+  "chief_owner": "A",
+  "owners": {
+    "A": {
+      "role": "Chief Integration, Architecture, Docs & CI Owner",
+      "is_chief_owner": true,
+      "cross_cutting": false,
+      "path_prefixes": [
+        ".ai/",
+        ".github/",
+        ".vscode/",
+        "docs/",
+        "gitbook/",
+        "i18n/",
+        "images/",
+        "public/",
+        "test-plans/",
+        "skills/"
+      ],
+      "root_files": [
+        ".dockerignore",
+        ".env.example",
+        ".gitignore",
+        ".npmignore",
+        ".nvmrc",
+        "CHANGELOG.md",
+        "CLAUDE.md",
+        "DOCKER.md",
+        "Dockerfile",
+        "LICENSE",
+        "MEMORY.md",
+        "README.md",
+        "README.zh-CN.md",
+        "bad_nodes.json",
+        "captain-definition",
+        "data.sqlite",
+        "docker-compose.yml",
+        "eslint.config.mjs",
+        "jsconfig.json",
+        "next.config.mjs",
+        "package.json",
+        "postcss.config.mjs",
+        "restart_nine_router.sh",
+        "start.sh",
+        "toggle-proxy-global.sh",
+        "vitest.config.mjs"
+      ]
+    },
+    "B": {
+      "role": "Next.js App, API, SQLite, CLI & Tests Owner",
+      "is_chief_owner": false,
+      "cross_cutting": false,
+      "path_prefixes": [
+        "src/",
+        "cli/",
+        "bin/",
+        "tests/",
+        "custom-server.js",
+        "proxy-global.js"
+      ],
+      "root_files": []
+    },
+    "C": {
+      "role": "Open-SSE Routing, Translator, MITM & Scripts Owner",
+      "is_chief_owner": false,
+      "cross_cutting": false,
+      "path_prefixes": [
+        "open-sse/",
+        "mitm/",
+        "scripts/"
+      ],
+      "root_files": []
+    },
+    "I": {
+      "role": "Security, Auth, Proxy & SSRF Bilateral Owner",
+      "is_chief_owner": false,
+      "cross_cutting": false,
+      "path_prefixes": [
+        "custom-server.js",
+        "proxy-global.js",
+        "mitm/"
+      ],
+      "root_files": [],
+      "bilateral_path_keywords": [
+        "auth",
+        "security",
+        "secret",
+        "password",
+        "token",
+        "oauth",
+        "proxy",
+        "mitm",
+        "ssrf",
+        "jwt"
+      ]
+    },
+    "K": {
+      "role": "Anti-Over-Engineering & Simplicity Owner",
+      "is_chief_owner": false,
+      "cross_cutting": true,
+      "blocks_on_style_nits": false,
+      "path_prefixes": [],
+      "root_files": [],
+      "trigger_extensions": [
+        ".js",
+        ".mjs",
+        ".cjs",
+        ".ts",
+        ".json",
+        ".yml",
+        ".yaml",
+        ".sh"
+      ]
+    }
+  }
+}

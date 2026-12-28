@@ -46,7 +46,8 @@
         "start.sh",
         "toggle-proxy-global.sh",
         "vitest.config.mjs"
-      ]
+      ],
+      "prompt_path": ".ai/owners/a.md"
     },
     "B": {
       "role": "Next.js App, API, SQLite, CLI & Tests Owner",
@@ -60,7 +61,8 @@
         "custom-server.js",
         "proxy-global.js"
       ],
-      "root_files": []
+      "root_files": [],
+      "prompt_path": ".ai/owners/b.md"
     },
     "C": {
       "role": "Open-SSE Routing, Translator, MITM & Scripts Owner",
@@ -71,7 +73,8 @@
         "mitm/",
         "scripts/"
       ],
-      "root_files": []
+      "root_files": [],
+      "prompt_path": ".ai/owners/c.md"
     },
     "I": {
       "role": "Security, Auth, Proxy & SSRF Bilateral Owner",
@@ -94,7 +97,8 @@
         "mitm",
         "ssrf",
         "jwt"
-      ]
+      ],
+      "prompt_path": ".ai/owners/i.md"
     },
     "K": {
       "role": "Anti-Over-Engineering & Simplicity Owner",
@@ -112,7 +116,8 @@
         ".yml",
         ".yaml",
         ".sh"
-      ]
+      ],
+      "prompt_path": ".ai/owners/k.md"
     }
   }
 }

@@ -76,26 +76,8 @@ tests/unit/codex-stt-transport.test.js :: sends only the converted file and proj
 tests/unit/codex-stt-persisted-refresh.test.js :: uses the real persisted refresh service before sending expired-account OAuth audio
 # live 网络：真打上游，5s 超时就红（默认 npm test 已排除 *.live.test.js，这两个
 # 没带 live 后缀所以还在里面；要么改名，要么给它们单独的超时）
-# 快照漂移：buildHeaders 改了，__snapshots__ 没跟着更（5 条，同因）
+# 快照漂移：buildHeaders 改了，__snapshots__ 没跟着更（4 条，同因）
 tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) cline → headers (apiKey / oauth)
 tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) clinepass → headers (apiKey / oauth)
-tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) kimi → headers (apiKey / oauth)
 tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) minimax-code → headers (apiKey / oauth)
 tests/translator/golden-url-header.test.js :: GOLDEN buildHeaders (default executor providers) minimax-code-global → headers (apiKey / oauth)
-# 契约漂移，要人拍板（代码还是测试哪边对，得看设计意图，不是改一行的事）
-tests/unit/codebuddy-block-backoff.test.js :: CodeBuddy Intl block backoff (#5024) does not classify every 11128 code as a block
-tests/unit/codebuddy-block-backoff.test.js :: CodeBuddy Intl block backoff (#5024) keeps the same text request-scoped for provider codebuddy-cn
-tests/unit/codebuddy-block-backoff.test.js :: CodeBuddy Intl block backoff (#5024) keeps the same text request-scoped for provider null
-tests/unit/codebuddy-block-backoff.test.js :: CodeBuddy Intl block backoff (#5024) keeps the same text request-scoped for provider openai
-tests/unit/codebuddy-block-backoff.test.js :: CodeBuddy Intl block backoff (#5024) still stops a combo on a malformed CodeBuddy request
-tests/unit/combo-credit-fallback.test.js :: combo credit fallback routes a 400 response correctly: Bad request
-
-# ── 2026-10-31 合并上游 master-oa (2cf10d3d) 后新红 ─────────────────────
-# 在干净的 origin/master-oa worktree 上同样红，不是本次合并引入的；按本文件约定
-# 记下来并写明缺什么。
-# proxyFetch 的 vi.mock 没带 clearProxyDispatchers：opencode.js 在 4 处换线点调它，
-# mock 里没有该导出，execute() 直接抛。要改的是测试的 mock，不是代码。
-# live 网络：真打上游 mimo，上游现在回 400（同上面那条「Unsupported model」一组的成因）。
-tests/unit/mimo-free.live.test.js :: MiMo Free anti-abuse gate (live) chat WITH Chrome User-Agent → 200
-# cloud/ 目录不在本仓库（tests 里 import cloud/src/handlers/embeddings.js），永远是 suite load 失败。
-tests/unit/embeddings.cloud.test.js :: <suite failed to load>

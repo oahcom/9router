@@ -68,12 +68,15 @@ describe("opencodeFingerprint 克隆体二次别名回归", () => {
   it("多层克隆后名字恒定，且每层 map 都指向真名", () => {
     let body = makeBody(["Bash"]);
     applyFingerprintTools(body, false);
-    const sent = namesOf(body)[0];
+    expect(namesOf(body).slice(0, 2)).toEqual(["read", "shell"]);
+    const sent = namesOf(body).find((n) => ALIAS_RE.test(n));
+    expect(sent).toMatch(ALIAS_RE);
 
     for (let i = 0; i < 3; i++) {
       body = structuredClone(body);
       const map = applyFingerprintTools(body, false);
-      expect(namesOf(body)[0]).toBe(sent);
+      expect(namesOf(body).slice(0, 2)).toEqual(["read", "shell"]);
+      expect(namesOf(body).find((n) => ALIAS_RE.test(n))).toBe(sent);
       expect(restoredName(map, sent)).toBe("Bash");
     }
   });
@@ -81,7 +84,9 @@ describe("opencodeFingerprint 克隆体二次别名回归", () => {
   it("克隆体上拿到的 map 能把上游回名还原成真名（三种响应形状）", () => {
     const body = makeBody(["Bash"]);
     applyFingerprintTools(body, false);
-    const sent = namesOf(body)[0];
+    expect(namesOf(body).slice(0, 2)).toEqual(["read", "shell"]);
+    const sent = namesOf(body).find((n) => ALIAS_RE.test(n));
+    expect(sent).toMatch(ALIAS_RE);
     const cloned = structuredClone(body);
     const map = applyFingerprintTools(cloned, false);
 

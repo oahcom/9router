@@ -1,13 +1,10 @@
 // #4983: OpenCode's free-tier gate rejects requests whose *egress IP* it has
-// flagged with 403 FreeTierError. The transport succeeds, so the existing
-// proxy-failure fallback never fires and every retry keeps leaving through the
-// same flagged proxy. Live measurement: identical body and headers in the same
-// minute — flagged pool → 403 FreeTierError, direct egress → 200.
+// flagged with 403 FreeTierError.
 //
-// proxyAwareFetch now inspects a proxied 403 and replays once on the direct
-// egress when the body carries the FreeTierError marker. strictProxy keeps its
-// contract (never leaves the configured path) and non-gate 403s pass through
-// untouched.
+// proxyAwareFetch now preserves proxied 403 FreeTierError rejections (without
+// bypassing ASIP via an unaccounted direct replay) so the OpenCode executor
+// can classify it as rate429 and notify ASIP to rotate the IP. strictProxy and
+// non-gate 403s likewise pass through untouched.
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const FREE_TIER_403 = JSON.stringify({
@@ -43,20 +40,21 @@ beforeEach(() => {
   fetchMock.mockReset();
 });
 
-describe("proxied 403 FreeTierError replays direct (#4983)", () => {
+describe("proxied 403 FreeTierError preserves rejection without direct replay (#4983)", () => {
   it("replays once on the direct egress and returns its 200", async () => {
+    // Contract updated in proxyFetch.js (preserveFreeTierRejection): preserve
+    // 403 FreeTierError on the proxied path without an unaccounted direct replay.
     proxiedThenDirect({
       proxiedResponse: () => new Response(FREE_TIER_403, { status: 403, headers: { "content-type": "application/json" } }),
-      directResponse: () => new Response("data: ok", { status: 200 }),
+      directResponse: () => new Response("must not run", { status: 200 }),
     });
 
     const res = await proxyAwareFetch("https://opencode.ai/inference/v1/chat/completions", { method: "POST", body: "{}" }, PROXY);
 
-    expect(res.status).toBe(200);
-    expect(await res.text()).toBe("data: ok");
-    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(res.status).toBe(403);
+    expect(await res.text()).toBe(FREE_TIER_403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(fetchMock.mock.calls[0][1]?.dispatcher).toBeTruthy();
-    expect(fetchMock.mock.calls[1][1]?.dispatcher).toBeFalsy();
   });
 
   it("keeps strictProxy on the configured path — returns the 403, no replay", async () => {
@@ -99,18 +97,15 @@ describe("proxied 403 FreeTierError replays direct (#4983)", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("surfaces the original 403 when the direct replay itself fails", async () => {
-    let call = 0;
-    fetchMock.mockImplementation(async (_url, opts = {}) => {
-      call += 1;
-      if (call === 1) return new Response(FREE_TIER_403, { status: 403, headers: { "content-type": "application/json" } });
-      expect(opts.dispatcher).toBeFalsy();
-      throw new Error("direct egress down");
-    });
+  it("surfaces the original 403 safely when reading the 403 body throws", async () => {
+    const broken = new Response(FREE_TIER_403, { status: 403, headers: { "content-type": "application/json" } });
+    broken.text = async () => { throw new Error("body read aborted"); };
+    fetchMock.mockImplementationOnce(async () => broken);
 
     const res = await proxyAwareFetch("https://opencode.ai/inference/v1/chat/completions", { method: "POST", body: "{}" }, PROXY);
 
+    expect(res).toBe(broken);
     expect(res.status).toBe(403);
-    expect(await res.text()).toBe(FREE_TIER_403);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 });

@@ -125,7 +125,7 @@ describe("清池范围：只失效相关端口（旧语义不变，爆炸半径�
     expect(bumpArgs.every((a) => a !== undefined)).toBe(true);
   });
 
-  it("URL 判不出来时回退全局（与旧行为一致）", async () => {
+  it("URL 判不出来时不触发全局清池（P0-2 契约）", async () => {
     // 无 proxyOptions 时会落到 env 代理（测试环境 http_proxy=127.0.0.1:7000），
     // 那仍是精确清池。真正拿不到 URL 的只有全直连：把代理环境变量清掉。
     const saved = {};
@@ -139,9 +139,8 @@ describe("清池范围：只失效相关端口（旧语义不变，爆炸半径�
       await executor.execute(makeArgs(null));
 
       const bumpArgs = bumpMock.mock.calls.map((c) => c[0]);
-      // 直连 → 上报/清池都拿不到端口，回退全局语义（与旧无参调用一致）
-      expect(bumpArgs.length).toBeGreaterThan(0);
-      expect(bumpArgs.every((a) => a === undefined)).toBe(true);
+      // 直连 / URL 判不出来 → 按 P0-2 契约不得触发全局 bump，避免误杀健康端口
+      expect(bumpArgs).toEqual([]);
     } finally {
       for (const [k, v] of Object.entries(saved)) {
         if (v !== undefined) process.env[k] = v;

@@ -68,10 +68,11 @@ describe("OpenCode transport failure failover", () => {
       body: { messages: [{ role: "user", content: "hello" }] },
       stream: false,
       credentials: { connectionId: "conn", rawHeaders: {} },
+      proxyOptions: { enabled: true, url: "http://127.0.0.1:7890" },
     });
 
     expect(transportMock, "无首字节超时应当重试一次").toHaveBeenCalledTimes(2);
-    expect(bumpMock, "重试必须换 generation，否则骑着同一条死 socket").toHaveBeenCalled();
+    expect(bumpMock, "重试必须换 generation，否则骑着同一条死 socket").toHaveBeenCalledWith("http://127.0.0.1:7890");
     expect(result.response.status).toBe(503);
   });
 

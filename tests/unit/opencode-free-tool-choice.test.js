@@ -24,13 +24,14 @@ const CREDS = { connectionId: "opencode-free-tool-choice-test" };
 const INPUT = [{ type: "message", role: "user", content: [{ type: "input_text", text: "hi" }] }];
 const TOOLS = [{ type: "function", name: "get_weather", description: "w", parameters: { type: "object", properties: {} } }];
 // Free-tier gate: caller tools are renamed to a stable neutral alias
-// (fn_<7 base36 chars of a name hash>, see neutralizeCallerToolNames), then the
-// fingerprint read/shell definitions are appended under their original names or
-// upstream answers 403 FreeTierError. Assert the alias contract, never a hash.
+// (fn_<7 base36 chars of a name hash>, see neutralizeCallerToolNames), and the
+// fingerprint read/shell definitions are prepended (2026-11-14 prefix-cache
+// optimization) under their original names or upstream answers 403 FreeTierError.
+// Assert the alias contract, never a hash.
 const ALIAS = /^fn_[0-9a-z]{7}$/;
 const WIRE_TOOLS = [
-  ...TOOLS.map((tool) => ({ ...tool, name: expect.stringMatching(ALIAS) })),
   ...OPENCODE_FINGERPRINT_TOOLS.map((name) => expect.objectContaining({ type: "function", name })),
+  ...TOOLS.map((tool) => ({ ...tool, name: expect.stringMatching(ALIAS) })),
 ];
 
 function responsesBody(model, tool_choice) {
@@ -58,7 +59,7 @@ describe("opencode Free 1.3 tool_choice auto-only", () => {
       expect(out.tool_choice).toBe("auto");
       expect(out.tools).toEqual(WIRE_TOOLS);
       expect(out.input).toEqual(INPUT);
-      aliases.push(out.tools[0].name);
+      aliases.push(out.tools.find((t) => ALIAS.test(t.name)).name);
     }
     // Cùng tên caller -> cùng alias ở mọi lượt (hash theo tên, không theo vị trí).
     expect(aliases[0]).toBe(aliases[1]);
@@ -96,8 +97,8 @@ describe("opencode Free 1.3 tool_choice auto-only", () => {
     expect(out.tool_choice).toEqual({ ...choice, name: expect.stringMatching(ALIAS) });
     // Chat lane mang tên trong function.name, Responses lane ở name.
     expect(out.tools.map((tool) => tool.name ?? tool.function?.name)).toEqual([
-      out.tool_choice.name,
       ...OPENCODE_FINGERPRINT_TOOLS,
+      out.tool_choice.name,
     ]);
   });
 

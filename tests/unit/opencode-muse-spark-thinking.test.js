@@ -216,8 +216,9 @@ describe("OpenCode Free Muse Spark thinking", () => {
     expect(types).toEqual(["message", "function_call", "function_call_output", "message"]);
     // Tools flattened and empty properties added. The caller's own `shell` clashes
     // with OpenCode's fingerprint tool, so it (and its prior call) travel under an
-    // alias while the exact read/shell definitions are appended.
-    expect(out.tools.slice(0, 1)).toEqual([
+    // alias while the exact read/shell definitions are prepended for prefix cache.
+    expect(out.tools.map((t) => t.name)).toEqual(["read", "shell", "shell_client"]);
+    expect(out.tools.slice(2)).toEqual([
       {
         type: "function",
         name: "shell_client",
@@ -225,7 +226,6 @@ describe("OpenCode Free Muse Spark thinking", () => {
         parameters: { type: "object", properties: {} },
       },
     ]);
-    expect(out.tools.map((t) => t.name)).toEqual(["shell_client", "read", "shell"]);
     expect(out.input.find((item) => item.type === "function_call").name).toBe("shell_client");
   });
 });

@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  vitest-baseline:
+    name: vitest-baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version-file: .nvmrc
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+      - name: Run Vitest baseline regression gate (fail-closed)
+        run: |
+          set -euo pipefail
+          report_path=".vitest-report.json"
+          trap 'rm -f "$report_path"' EXIT
+          set +e
+          npx vitest run --reporter=json --outputFile="$report_path"
+          vrc=$?
+          set -e
+          if [ ! -s "$report_path" ]; then
+            echo "::error::vitest exited with $vrc without producing a non-empty JSON report" >&2
+            exit "${vrc:-1}"
+          fi
+          node scripts/check-known-fails.mjs "$report_path"
+      - name: Validate Schema v3 owner roster and LF encoding
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const rel of [".ai/owners/release-owners.json", ".github/workflows/ci.yml"]) {
+              const raw = fs.readFileSync(rel);
+              if (raw.includes(Buffer.from("\r\n"))) throw new Error(`CRLF found in ${rel}`);
+            }
+            const cfg = JSON.parse(fs.readFileSync(".ai/owners/release-owners.json", "utf8"));
+            if (cfg.schema_version !== 3 || cfg.repo !== "oahcom/9router") throw new Error("invalid header");
+            const chief = cfg.chief_owner;
+            if (!cfg.owners || !cfg.owners[chief]) throw new Error("missing chief");
+            for (const [oid, spec] of Object.entries(cfg.owners)) {
+              if (typeof spec.role !== "string" || !spec.role.trim()) throw new Error(`${oid}: missing role`);
+              if (spec.is_chief_owner !== (oid === chief)) throw new Error(`${oid}: invalid is_chief_owner`);
+              const pp = spec.prompt_path;
+              if (typeof pp !== "string" || !pp.trim() || pp.startsWith("/") || pp.split("/").includes("..")) throw new Error(`${oid}: invalid prompt_path`);
+              if (!fs.existsSync(pp) || fs.readFileSync(pp).includes(Buffer.from("\r\n"))) throw new Error(`${oid}: missing or CRLF prompt_path ${pp}`);
+            }
+            if (cfg.owners.K?.cross_cutting !== true) throw new Error("K must be cross_cutting");
+            console.log("owner roster validated:", Object.keys(cfg.owners));
+          '
